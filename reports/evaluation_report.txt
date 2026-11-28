@@ -1,0 +1,44 @@
+Selected Model: SVC (RBF)
+Random Seed: 42
+Dataset Size: 6000
+Split Sizes: train=4200, val=900, test=900
+Data Leakage Note: Dataset CSV has no session or recording identifier column; stratified random splitting (70/15/15) was used. Random splitting does not fully eliminate near-duplicate frame leakage across consecutive webcam captures.
+
+Validation Metrics:
+  - RandomForestClassifier: accuracy=0.9989, macro_f1=0.9989, macro_precision=0.9989, macro_recall=0.9989
+  - SVC (RBF): accuracy=1.0000, macro_f1=1.0000, macro_precision=1.0000, macro_recall=1.0000
+
+Held-Out Test Metrics:
+  accuracy=1.0000, macro_f1=1.0000, macro_precision=1.0000, macro_recall=1.0000
+
+Held-Out Test Classification Report:
+              precision    recall  f1-score   support
+
+           A       1.00      1.00      1.00        37
+           B       1.00      1.00      1.00        37
+           C       1.00      1.00      1.00        37
+           D       1.00      1.00      1.00        38
+           E       1.00      1.00      1.00        38
+           F       1.00      1.00      1.00        37
+           G       1.00      1.00      1.00        38
+           H       1.00      1.00      1.00        38
+           I       1.00      1.00      1.00        37
+           K       1.00      1.00      1.00        37
+           L       1.00      1.00      1.00        38
+           M       1.00      1.00      1.00        37
+           N       1.00      1.00      1.00        37
+           O       1.00      1.00      1.00        37
+           P       1.00      1.00      1.00        38
+           Q       1.00      1.00      1.00        38
+           R       1.00      1.00      1.00        37
+           S       1.00      1.00      1.00        38
+           T       1.00      1.00      1.00        37
+           U       1.00      1.00      1.00        38
+           V       1.00      1.00      1.00        38
+           W       1.00      1.00      1.00        37
+           X       1.00      1.00      1.00        38
+           Y       1.00      1.00      1.00        38
+
+    accuracy                           1.00       900
+   macro avg       1.00      1.00      1.00       900
+weighted avg       1.00      1.00      1.00       900
