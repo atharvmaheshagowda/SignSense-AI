@@ -1,0 +1,16 @@
+Dynamic Model: Keras LSTM
+Classes: ['HELLO', 'NO_SIGN', 'THANK_YOU']
+Split Sizes: train=57, val=12, test=13
+Best Epoch (val_loss): 6/18
+Best Val Loss: 0.3613
+Test Accuracy: 0.9231, Macro F1: 0.9030, Macro Precision: 0.9444, Macro Recall: 0.8889
+
+              precision    recall  f1-score   support
+
+       HELLO       1.00      1.00      1.00         5
+     NO_SIGN       1.00      0.67      0.80         3
+   THANK_YOU       0.83      1.00      0.91         5
+
+    accuracy                           0.92        13
+   macro avg       0.94      0.89      0.90        13
+weighted avg       0.94      0.92      0.92        13

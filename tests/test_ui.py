@@ -6,7 +6,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from src.camera import CameraError
+from src.dynamic_sign_recognizer import DynamicSignRecognizer
 from src.hand_detector import DetectedHand
+from src.mode_manager import ModeManager, SignMode
 from src.sign_recognizer import PredictionResult, PredictionSmoother, SentenceBuilder
 from src.ui import RecognitionSession
 
@@ -111,6 +113,55 @@ class TestRecognitionSession(unittest.TestCase):
         session.start_camera()
         with self.assertRaises(CameraError):
             session.process_next_frame()
+
+    @patch("src.ui.read_frame")
+    @patch("src.ui.initialize_camera")
+    def test_mode_switching_clears_buffers_and_routes_pipelines(
+        self, mock_init_cam: MagicMock, mock_read_frame: MagicMock
+    ) -> None:
+        mock_cap = MagicMock()
+        mock_cap.isOpened.return_value = True
+        mock_init_cam.return_value = mock_cap
+        mock_read_frame.return_value = (True, np.zeros((480, 640, 3), dtype=np.uint8))
+
+        landmarks = [(0.02 * i, 0.01 * i, 0.0) for i in range(21)]
+        mock_detector = MagicMock()
+        mock_detector.detect.return_value = [
+            DetectedHand(landmarks=landmarks, handedness="Right", score=0.95)
+        ]
+
+        mock_recognizer = MagicMock()
+        mock_recognizer.predict_landmarks.return_value = PredictionResult(
+            label="A", raw_label="A", score=0.95, score_type="probability", is_confident=True
+        )
+
+        dyn = DynamicSignRecognizer(model_path="models/nonexistent_dyn.joblib")
+        smoother = PredictionSmoother(window_size=3, min_consensus=1)
+        session = RecognitionSession(
+            recognizer=mock_recognizer,
+            detector=mock_detector,
+            smoother=smoother,
+            dynamic_recognizer=dyn,
+            mode_manager=ModeManager(initial_mode=SignMode.STATIC),
+        )
+        session.start_camera()
+
+        static_state = session.process_next_frame()
+        assert static_state is not None
+        self.assertEqual(static_state.selected_mode, "STATIC")
+        self.assertEqual(static_state.active_mode, "STATIC")
+        self.assertEqual(static_state.stable_label, "A")
+
+        # Switching to DYNAMIC clears static smoother and routes to dynamic pipeline
+        session.set_mode(SignMode.DYNAMIC)
+        self.assertIsNone(smoother.stable_label)
+
+        dyn_state = session.process_next_frame()
+        assert dyn_state is not None
+        self.assertEqual(dyn_state.selected_mode, "DYNAMIC")
+        self.assertEqual(dyn_state.active_mode, "DYNAMIC")
+        self.assertEqual(dyn_state.prediction_status, "Dynamic model not trained yet")
+        self.assertIsNone(dyn_state.stable_label)
 
 
 if __name__ == "__main__":

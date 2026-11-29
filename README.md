@@ -123,6 +123,22 @@ Launch the polished dark-themed Tkinter desktop application:
 - **Offline operation**: Runs 100% locally on CPU using `models/hand_landmarker.task` and `models/sign_classifier.joblib` with no external APIs or internet calls.
 - **Current limitations**: Supports the 24 static ASL alphabet letters (`J` and `Z` excluded) for the primary detected hand; accuracy can vary under lighting or background conditions different from the training session.
 
+## Phase 7: Recognition Modes, Dynamic Collection & LSTM Training
+
+- **Recognition Modes**: Switch between **Auto**, **Static**, and **Dynamic** in the desktop UI (`desktop_app.py`).
+- **Dynamic Dataset Collection**:
+  - Select or enter a dynamic sign label (including `NO_SIGN` / `NONE`, `HELLO`, `THANK_YOU`, `J`, `Z`, etc.).
+  - Click **Start Rec** to record a temporal sequence of 63-feature hand landmarks, and **Stop & Save** (or wait for the 2.5s auto-stop) to save a validated JSON sample under `data/dynamic/raw/<LABEL>/<sample_id>.json`.
+- **Inspect Dynamic Dataset**:
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/inspect_dynamic_dataset.py
+  ```
+- **Train Dynamic LSTM Classifier**:
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/train_dynamic_model.py
+  ```
+  Exports `models/dynamic_sign_model.keras`, `models/dynamic_sign_metadata.json`, and evaluation reports/curves in `reports/`.
+
 ## Running Tests
 
 ```powershell

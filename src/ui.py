@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 from typing import Optional, Sequence
 
 import cv2
@@ -13,7 +13,14 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from src.camera import CameraError, initialize_camera, read_frame, release_camera
+from src.dynamic_dataset_collector import (
+    DEFAULT_DYNAMIC_LABELS,
+    DynamicDatasetCollector,
+    DynamicDatasetError,
+)
+from src.dynamic_sign_recognizer import DynamicSignRecognizer, DynamicSignRecognizerError
 from src.hand_detector import DetectedHand, HandDetector, HandDetectorError
+from src.mode_manager import ModeManager, SignMode
 from src.sign_recognizer import (
     PredictionResult,
     PredictionSmoother,
@@ -35,6 +42,15 @@ class FrameState:
     hand_status: str
     prediction_status: str
     confidence_text: str
+    selected_mode: str = "AUTO"
+    active_mode: str = "STATIC"
+    is_recording: bool = False
+    recording_label: str = ""
+    recording_frames: int = 0
+    recording_duration: float = 0.0
+    recording_message: str = ""
+    recording_saved_path: Optional[str] = None
+    recording_error: bool = False
 
 
 class RecognitionSession:
@@ -46,6 +62,9 @@ class RecognitionSession:
         detector: Optional[HandDetector] = None,
         smoother: Optional[PredictionSmoother] = None,
         sentence_builder: Optional[SentenceBuilder] = None,
+        dynamic_recognizer: Optional[DynamicSignRecognizer] = None,
+        mode_manager: Optional[ModeManager] = None,
+        dynamic_collector: Optional[DynamicDatasetCollector] = None,
         camera_index: int = 0,
     ) -> None:
         self.camera_index = camera_index
@@ -53,6 +72,9 @@ class RecognitionSession:
         self._detector = detector
         self.smoother = smoother or PredictionSmoother(window_size=8, min_consensus=5)
         self.sentence_builder = sentence_builder or SentenceBuilder()
+        self.dynamic_recognizer = dynamic_recognizer or DynamicSignRecognizer()
+        self.mode_manager = mode_manager or ModeManager()
+        self.dynamic_collector = dynamic_collector or DynamicDatasetCollector()
 
         self._cap: Optional[cv2.VideoCapture] = None
         self._prev_time: Optional[float] = None
@@ -62,6 +84,12 @@ class RecognitionSession:
     def is_running(self) -> bool:
         """Return True if the webcam is currently active."""
         return self._cap is not None and self._cap.isOpened()
+
+    def set_mode(self, mode: SignMode | str) -> None:
+        """Switch recognition mode and clear incompatible prediction/sequence buffers."""
+        self.mode_manager.set_mode(mode)
+        self.smoother.reset()
+        self.dynamic_recognizer.reset()
 
     def start_camera(self) -> None:
         """Initialize detector (if needed) and open the webcam once."""
@@ -75,14 +103,31 @@ class RecognitionSession:
         self._prev_time = time.perf_counter()
         self._fps = 0.0
         self.smoother.reset()
+        self.dynamic_recognizer.reset()
 
     def stop_camera(self) -> None:
         """Stop the webcam and reset transient prediction state."""
+        if self.dynamic_collector.is_recording:
+            self.dynamic_collector.cancel_recording()
         release_camera(self._cap)
         self._cap = None
         self._prev_time = None
         self._fps = 0.0
         self.smoother.reset()
+        self.dynamic_recognizer.reset()
+
+    def start_dynamic_recording(self, label: str) -> str:
+        """Start recording a dynamic sign sample if the camera is active."""
+        if not self.is_running:
+            raise DynamicDatasetError("Start the camera before recording a dynamic sample.")
+        self.smoother.reset()
+        self.dynamic_recognizer.reset()
+        return self.dynamic_collector.start_recording(label)
+
+    def stop_dynamic_recording(self) -> str:
+        """Stop and save the active dynamic sign sample, returning the saved path."""
+        saved_path = self.dynamic_collector.stop_and_save()
+        return str(saved_path)
 
     def shutdown(self) -> None:
         """Release camera and MediaPipe detector resources safely."""
@@ -92,7 +137,7 @@ class RecognitionSession:
             self._detector = None
 
     def process_next_frame(self) -> Optional[FrameState]:
-        """Capture one frame, run detection/recognition, and return FrameState."""
+        """Capture one frame, route through active mode pipeline, and return FrameState."""
         if not self.is_running or self._detector is None:
             return None
 
@@ -113,14 +158,78 @@ class RecognitionSession:
         self._detector.draw_landmarks(frame, hands)
 
         prediction: Optional[PredictionResult] = None
+        stable_label: Optional[str] = None
+        hand_status = (
+            f"Hand detected ({hands[0].handedness})" if hands else "No hand detected"
+        )
+
+        if self.dynamic_collector.is_recording:
+            rec_label = self.dynamic_collector.active_label
+            landmarks = hands[0].landmarks if hands else None
+            _, should_stop, warn = self.dynamic_collector.record_landmarks(
+                landmarks, now=now
+            )
+            rec_frames = self.dynamic_collector.frame_count
+            rec_elapsed = self.dynamic_collector.get_elapsed_seconds(now=now)
+            saved_path: Optional[str] = None
+            rec_error = False
+            rec_msg = warn or f"Recording '{rec_label}'..."
+
+            if should_stop:
+                try:
+                    saved_path = str(self.dynamic_collector.stop_and_save())
+                    count = self.dynamic_collector.get_label_count(rec_label)
+                    rec_msg = f"Saved '{rec_label}' sample #{count}"
+                except DynamicDatasetError as exc:
+                    rec_msg = str(exc)
+                    rec_error = True
+
+            return FrameState(
+                frame_bgr=frame,
+                fps=self._fps,
+                hands=hands,
+                prediction=None,
+                stable_label=None,
+                hand_status=hand_status,
+                prediction_status="Paused (Recording dynamic sample)",
+                confidence_text="-",
+                selected_mode=self.mode_manager.selected_mode.value,
+                active_mode=self.mode_manager.active_mode.value,
+                is_recording=self.dynamic_collector.is_recording,
+                recording_label=rec_label,
+                recording_frames=rec_frames,
+                recording_duration=rec_elapsed,
+                recording_message=rec_msg,
+                recording_saved_path=saved_path,
+                recording_error=rec_error,
+            )
+
         if hands:
-            try:
-                prediction = self.recognizer.predict_landmarks(hands[0].landmarks)
-                stable_label = self.smoother.update(prediction.label)
-            except SignRecognizerError:
-                stable_label = self.smoother.update(None)
+            mode_state = self.mode_manager.update(hands[0].landmarks, timestamp=now)
+            if mode_state.mode_changed:
+                if mode_state.active_mode == SignMode.DYNAMIC:
+                    self.smoother.reset()
+                else:
+                    self.dynamic_recognizer.reset()
+
+            if mode_state.active_mode == SignMode.STATIC:
+                try:
+                    prediction = self.recognizer.predict_landmarks(hands[0].landmarks)
+                    stable_label = self.smoother.update(prediction.label)
+                except SignRecognizerError:
+                    stable_label = self.smoother.update(None)
+            else:
+                try:
+                    self.dynamic_recognizer.push_landmarks(hands[0].landmarks)
+                    prediction = self.dynamic_recognizer.predict_sequence()
+                    stable_label = prediction.label if prediction.is_confident else None
+                except DynamicSignRecognizerError:
+                    prediction = None
+                    stable_label = None
         else:
+            mode_state = self.mode_manager.update(None, timestamp=now)
             stable_label = self.smoother.update(None)
+            self.dynamic_recognizer.reset()
 
         hand_status = (
             f"Hand detected ({hands[0].handedness})" if hands else "No hand detected"
@@ -128,12 +237,18 @@ class RecognitionSession:
         if not hands:
             prediction_status = "No hand detected"
             confidence_text = "-"
+        elif mode_state.active_mode == SignMode.DYNAMIC and not self.dynamic_recognizer.is_trained:
+            prediction_status = "Dynamic model not trained yet"
+            confidence_text = "-"
         elif prediction is None:
             prediction_status = "Waiting"
             confidence_text = "-"
         elif prediction.label == "Uncertain":
             prediction_status = "Uncertain"
             confidence_text = self._format_confidence(prediction)
+        elif prediction.label == "Collecting...":
+            prediction_status = "Collecting sequence..."
+            confidence_text = "-"
         elif stable_label is not None:
             prediction_status = "Stable"
             confidence_text = self._format_confidence(prediction)
@@ -150,6 +265,8 @@ class RecognitionSession:
             hand_status=hand_status,
             prediction_status=prediction_status,
             confidence_text=confidence_text,
+            selected_mode=mode_state.selected_mode.value,
+            active_mode=mode_state.active_mode.value,
         )
 
     @staticmethod
@@ -355,15 +472,66 @@ class SignSenseApp:
         )
         self.stop_btn.pack(side="left")
 
-        # Right column: Prediction + Text Builder + Shortcuts
+        # Right column: Mode Selector + Prediction + Text Builder + Shortcuts
         right_col = tk.Frame(self.root, bg=BG_ROOT)
         right_col.grid(row=1, column=1, sticky="nsew", padx=(8, 16), pady=(0, 14))
         right_col.columnconfigure(0, weight=1)
-        right_col.rowconfigure(1, weight=1)
+        right_col.rowconfigure(2, weight=1)
+
+        # Mode selector card
+        mode_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
+        mode_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        mode_card.columnconfigure(0, weight=1)
+
+        mode_top = tk.Frame(mode_card, bg=BG_CARD)
+        mode_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
+        mode_top.columnconfigure(0, weight=1)
+
+        tk.Label(
+            mode_top,
+            text="RECOGNITION MODE",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w")
+
+        self.mode_status_label = tk.Label(
+            mode_top,
+            text="Selected: AUTO  |  Active: STATIC",
+            bg=BG_CARD,
+            fg=ACCENT_BLUE,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.mode_status_label.grid(row=0, column=1, sticky="e")
+
+        mode_btns = tk.Frame(mode_card, bg=BG_CARD)
+        mode_btns.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+        for col in range(3):
+            mode_btns.columnconfigure(col, weight=1)
+
+        self.mode_buttons: dict[SignMode, tk.Button] = {}
+        for col, (mode_val, label) in enumerate(
+            ((SignMode.AUTO, "Auto"), (SignMode.STATIC, "Static"), (SignMode.DYNAMIC, "Dynamic"))
+        ):
+            btn = tk.Button(
+                mode_btns,
+                text=label,
+                command=lambda m=mode_val: self.handle_set_mode(m),
+                bg=ACCENT_BLUE if mode_val == SignMode.AUTO else BG_SURFACE,
+                fg=TEXT_PRIMARY,
+                activebackground=ACCENT_BLUE_HOVER,
+                activeforeground=TEXT_PRIMARY,
+                relief="flat",
+                font=("Segoe UI", 9, "bold"),
+                pady=6,
+                cursor="hand2",
+            )
+            btn.grid(row=0, column=col, sticky="ew", padx=3)
+            self.mode_buttons[mode_val] = btn
 
         # Prediction card
         pred_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
-        pred_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        pred_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         pred_card.columnconfigure(0, weight=1)
 
         tk.Label(
@@ -419,7 +587,7 @@ class SignSenseApp:
 
         # Recognized text card
         text_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
-        text_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+        text_card.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
         text_card.columnconfigure(0, weight=1)
         text_card.rowconfigure(1, weight=1)
 
@@ -455,9 +623,102 @@ class SignSenseApp:
         self._make_action_btn(text_btns, "Space", self.handle_insert_space, 2)
         self._make_action_btn(text_btns, "Clear", self.handle_clear_text, 3)
 
+        # Dynamic dataset collection card
+        collect_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
+        collect_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        collect_card.columnconfigure(0, weight=1)
+
+        collect_top = tk.Frame(collect_card, bg=BG_CARD)
+        collect_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
+        collect_top.columnconfigure(0, weight=1)
+
+        tk.Label(
+            collect_top,
+            text="DYNAMIC DATASET COLLECTION",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w")
+
+        self.rec_saved_count_label = tk.Label(
+            collect_top,
+            text="Saved: 0",
+            bg=BG_CARD,
+            fg=ACCENT_BLUE,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.rec_saved_count_label.grid(row=0, column=1, sticky="e")
+
+        collect_row = tk.Frame(collect_card, bg=BG_CARD)
+        collect_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
+        collect_row.columnconfigure(0, weight=1)
+
+        self.dynamic_label_var = tk.StringVar(value=DEFAULT_DYNAMIC_LABELS[1])
+        self.dynamic_label_combo = ttk.Combobox(
+            collect_row,
+            textvariable=self.dynamic_label_var,
+            values=list(DEFAULT_DYNAMIC_LABELS),
+            font=("Segoe UI", 10),
+        )
+        self.dynamic_label_combo.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.dynamic_label_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_dynamic_label_count())
+        self.dynamic_label_combo.bind("<KeyRelease>", lambda _e: self._refresh_dynamic_label_count())
+
+        self.rec_start_btn = tk.Button(
+            collect_row,
+            text="Start Rec",
+            command=self.handle_start_recording,
+            bg=ACCENT_BLUE,
+            fg=TEXT_PRIMARY,
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=5,
+            cursor="hand2",
+        )
+        self.rec_start_btn.grid(row=0, column=1, padx=(0, 4))
+
+        self.rec_stop_btn = tk.Button(
+            collect_row,
+            text="Stop & Save",
+            command=self.handle_stop_recording,
+            bg=BG_SURFACE,
+            fg=TEXT_PRIMARY,
+            activebackground=BORDER_SUBTLE,
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=5,
+            state="disabled",
+            cursor="hand2",
+        )
+        self.rec_stop_btn.grid(row=0, column=2)
+
+        self.rec_progress_label = tk.Label(
+            collect_card,
+            text="0.0s / 2.5s  |  0 frames",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Consolas", 9),
+        )
+        self.rec_progress_label.grid(row=2, column=0, sticky="w", padx=14, pady=(0, 2))
+
+        self.rec_status_label = tk.Label(
+            collect_card,
+            text="Ready to record dynamic sequence",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9),
+        )
+        self.rec_status_label.grid(row=3, column=0, sticky="w", padx=14, pady=(0, 10))
+        self._refresh_dynamic_label_count()
+
         # Keyboard shortcuts card
         help_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
-        help_card.grid(row=2, column=0, sticky="ew")
+        help_card.grid(row=4, column=0, sticky="ew")
 
         tk.Label(
             help_card,
@@ -504,13 +765,20 @@ class SignSenseApp:
         return btn
 
     def _bind_shortcuts(self) -> None:
-        self.root.bind("<space>", lambda _e: self.handle_add_letter())
-        self.root.bind("<BackSpace>", lambda _e: self.handle_backspace())
-        self.root.bind("<Return>", lambda _e: self.handle_insert_space())
-        self.root.bind("<KeyPress-c>", lambda _e: self.handle_clear_text())
-        self.root.bind("<KeyPress-C>", lambda _e: self.handle_clear_text())
-        self.root.bind("<KeyPress-q>", lambda _e: self.on_close())
-        self.root.bind("<KeyPress-Q>", lambda _e: self.on_close())
+        def _guard(fn: object):
+            def _handler(event: tk.Event) -> None:
+                if isinstance(event.widget, (tk.Entry, ttk.Combobox)):
+                    return
+                fn()  # type: ignore[operator]
+            return _handler
+
+        self.root.bind("<space>", _guard(self.handle_add_letter))
+        self.root.bind("<BackSpace>", _guard(self.handle_backspace))
+        self.root.bind("<Return>", _guard(self.handle_insert_space))
+        self.root.bind("<KeyPress-c>", _guard(self.handle_clear_text))
+        self.root.bind("<KeyPress-C>", _guard(self.handle_clear_text))
+        self.root.bind("<KeyPress-q>", _guard(self.on_close))
+        self.root.bind("<KeyPress-Q>", _guard(self.on_close))
         self.root.bind("<Escape>", lambda _e: self.on_close())
 
     def _set_error_state(self, message: str) -> None:
@@ -518,6 +786,27 @@ class SignSenseApp:
         self.pred_status_label.config(text=f"Error: {message}", fg=DANGER_RED)
         self.start_btn.config(state="disabled")
         messagebox.showerror("SignSense AI Error", message)
+
+    def handle_set_mode(self, mode: SignMode) -> None:
+        if self.session is None:
+            return
+        self.session.set_mode(mode)
+        self._latest_stable = None
+        for mode_key, btn in self.mode_buttons.items():
+            btn.config(bg=ACCENT_BLUE if mode_key == mode else BG_SURFACE)
+
+        selected = self.session.mode_manager.selected_mode.value
+        active = self.session.mode_manager.active_mode.value
+        self.mode_status_label.config(text=f"Selected: {selected}  |  Active: {active}")
+
+        if active == SignMode.DYNAMIC.value and not self.session.dynamic_recognizer.is_trained:
+            self.predicted_letter_label.config(text="-", fg=TEXT_MUTED, font=("Segoe UI", 52, "bold"))
+            self.pred_status_label.config(text="Status: Dynamic model not trained yet", fg=WARN_AMBER)
+        else:
+            self.predicted_letter_label.config(text="-", fg=TEXT_PRIMARY, font=("Segoe UI", 52, "bold"))
+            self.pred_status_label.config(text="Status: Ready", fg=TEXT_MUTED)
+        self.stable_label_widget.config(text="Stable: -")
+        self.confidence_label.config(text="Confidence: -")
 
     def handle_start_camera(self) -> None:
         if self.session is None or self.session.is_running:
@@ -557,6 +846,55 @@ class SignSenseApp:
         self.pred_status_label.config(text="Status: Camera stopped", fg=TEXT_MUTED)
         self.start_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
+        self.rec_start_btn.config(state="normal")
+        self.rec_stop_btn.config(state="disabled")
+        self.dynamic_label_combo.config(state="normal")
+        self.rec_progress_label.config(text="0.0s / 2.5s  |  0 frames")
+
+    def _refresh_dynamic_label_count(self) -> None:
+        if self.session is None:
+            return
+        label = self.dynamic_label_var.get()
+        count = self.session.dynamic_collector.get_label_count(label)
+        self.rec_saved_count_label.config(text=f"Saved: {count}")
+
+    def handle_start_recording(self) -> None:
+        if self.session is None:
+            return
+        label = self.dynamic_label_var.get()
+        try:
+            cleaned = self.session.start_dynamic_recording(label)
+        except DynamicDatasetError as exc:
+            self.rec_status_label.config(text=str(exc), fg=DANGER_RED)
+            return
+
+        self.dynamic_label_var.set(cleaned)
+        self._refresh_dynamic_label_count()
+        self.rec_start_btn.config(state="disabled")
+        self.rec_stop_btn.config(state="normal")
+        self.dynamic_label_combo.config(state="disabled")
+        self.rec_status_label.config(text=f"Recording '{cleaned}'...", fg=WARN_AMBER)
+
+    def handle_stop_recording(self) -> None:
+        if self.session is None:
+            return
+        try:
+            self.session.stop_dynamic_recording()
+            label = self.dynamic_label_var.get()
+            count = self.session.dynamic_collector.get_label_count(label)
+            self.rec_saved_count_label.config(text=f"Saved: {count}")
+            self.rec_status_label.config(
+                text=f"Saved '{label}' sample #{count}", fg=SUCCESS_GREEN
+            )
+        except DynamicDatasetError as exc:
+            self.rec_status_label.config(text=str(exc), fg=DANGER_RED)
+        finally:
+            self.rec_start_btn.config(state="normal")
+            self.rec_stop_btn.config(state="disabled")
+            self.dynamic_label_combo.config(state="normal")
+            self.rec_progress_label.config(
+                text=f"0.0s / {self.session.dynamic_collector.max_duration_seconds:.1f}s  |  0 frames"
+            )
 
     def _schedule_next_frame(self) -> None:
         self._after_id = self.root.after(self.FRAME_INTERVAL_MS, self._update_loop)
@@ -593,6 +931,10 @@ class SignSenseApp:
         self.preview_label.config(image=self._photo_image, text="")
 
         self.fps_label.config(text=f"FPS: {state.fps:.1f}", fg=SUCCESS_GREEN)
+        self.mode_status_label.config(
+            text=f"Selected: {state.selected_mode}  |  Active: {state.active_mode}",
+            fg=WARN_AMBER if state.active_mode == SignMode.DYNAMIC.value else ACCENT_BLUE,
+        )
         self.hand_status_label.config(
             text=state.hand_status,
             fg=SUCCESS_GREEN if state.hands else WARN_AMBER,
@@ -601,6 +943,16 @@ class SignSenseApp:
         if state.prediction is None:
             self.predicted_letter_label.config(text="-", fg=TEXT_MUTED, font=("Segoe UI", 52, "bold"))
             self.pred_status_label.config(text=f"Status: {state.prediction_status}", fg=WARN_AMBER)
+        elif state.prediction.label == "Not Trained":
+            self.predicted_letter_label.config(
+                text="N/A",
+                fg=WARN_AMBER,
+                font=("Segoe UI", 36, "bold"),
+            )
+            self.pred_status_label.config(
+                text=f"Status: {state.prediction_status}",
+                fg=WARN_AMBER,
+            )
         elif state.prediction.label == "Uncertain":
             self.predicted_letter_label.config(
                 text="Uncertain",
@@ -623,6 +975,27 @@ class SignSenseApp:
             text=f"Stable: {state.stable_label or '-'}"
         )
         self.confidence_label.config(text=f"Confidence: {state.confidence_text}")
+
+        if state.is_recording:
+            max_dur = self.session.dynamic_collector.max_duration_seconds if self.session else 2.5
+            self.rec_progress_label.config(
+                text=f"{state.recording_duration:.1f}s / {max_dur:.1f}s  |  {state.recording_frames} frames"
+            )
+            self.rec_status_label.config(
+                text=state.recording_message,
+                fg=WARN_AMBER,
+            )
+        elif state.recording_saved_path is not None or state.recording_error:
+            self.rec_start_btn.config(state="normal")
+            self.rec_stop_btn.config(state="disabled")
+            self.dynamic_label_combo.config(state="normal")
+            self._refresh_dynamic_label_count()
+            max_dur = self.session.dynamic_collector.max_duration_seconds if self.session else 2.5
+            self.rec_progress_label.config(text=f"0.0s / {max_dur:.1f}s  |  0 frames")
+            self.rec_status_label.config(
+                text=state.recording_message,
+                fg=DANGER_RED if state.recording_error else SUCCESS_GREEN,
+            )
 
     def _refresh_text_box(self) -> None:
         if self.session is None:
