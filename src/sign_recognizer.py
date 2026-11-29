@@ -1,4 +1,4 @@
-"""Offline sign classification, confidence scoring, smoothing, and text buffer."""
+"""Offline sign classification, confidence scoring, smoothing, duplicate guard, and text buffer."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import time
 from typing import Any, Deque, List, Optional, Sequence
 
 import joblib
@@ -23,6 +24,10 @@ DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "sign_classifier.joblib"
 DEFAULT_METADATA_PATH = PROJECT_ROOT / "models" / "model_metadata.json"
 DEFAULT_CONFIDENCE_THRESHOLD = 0.60
 
+IGNORED_SIGNS = frozenset(
+    {"NO_SIGN", "NONE", "Uncertain", "Not Trained", "Collecting..."}
+)
+
 
 class SignRecognizerError(RuntimeError):
     """Raised when model loading, metadata validation, or inference fails."""
@@ -30,7 +35,7 @@ class SignRecognizerError(RuntimeError):
 
 @dataclass(frozen=True)
 class PredictionResult:
-    """Result of classifying a single 63-feature hand landmark vector."""
+    """Result of classifying a static 63-feature vector or dynamic sequence."""
 
     label: str
     raw_label: str
@@ -232,7 +237,9 @@ class PredictionSmoother:
             return None
 
         self._window.append(label)
-        valid_counts = Counter(lbl for lbl in self._window if lbl != "Uncertain")
+        valid_counts = Counter(
+            lbl for lbl in self._window if lbl not in IGNORED_SIGNS
+        )
         if not valid_counts:
             self.stable_label = None
             return None
@@ -247,35 +254,135 @@ class PredictionSmoother:
         self.stable_label = None
 
 
+class DuplicateSignGuard:
+    """Prevents continuous holding of one sign from appending duplicate words."""
+
+    def __init__(self, cooldown_seconds: float = 1.5) -> None:
+        if cooldown_seconds < 0:
+            raise ValueError("cooldown_seconds must be non-negative.")
+        self.cooldown_seconds = float(cooldown_seconds)
+        self._last_accepted_label: Optional[str] = None
+        self._last_accepted_time: float = float("-inf")
+        self._awaiting_reset: bool = False
+
+    def should_accept(
+        self,
+        label: Optional[str],
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True if ``label`` represents a new valid sign commitment."""
+        if label is None or label in ("NO_SIGN", "NONE"):
+            self._awaiting_reset = False
+            return False
+        if not label or label in IGNORED_SIGNS:
+            return False
+
+        current = time.perf_counter() if now is None else float(now)
+
+        if label != self._last_accepted_label:
+            self._last_accepted_label = label
+            self._last_accepted_time = current
+            self._awaiting_reset = True
+            return True
+
+        if self._awaiting_reset or (current - self._last_accepted_time) < self.cooldown_seconds:
+            return False
+
+        self._last_accepted_time = current
+        self._awaiting_reset = True
+        return True
+
+    def notify_reset(self) -> None:
+        """Signal a genuine break (no hand or NO_SIGN) so the same word can repeat."""
+        self._awaiting_reset = False
+
+    def clear(self) -> None:
+        """Reset all duplicate tracking state."""
+        self._last_accepted_label = None
+        self._last_accepted_time = float("-inf")
+        self._awaiting_reset = False
+
+
 class SentenceBuilder:
-    """Simple user-controlled text buffer for building words from stable signs."""
+    """Unified text buffer supporting static alphabet letters and dynamic words."""
 
     def __init__(self) -> None:
-        self._chars: List[str] = []
+        self._chunks: List[str] = []
 
     @property
     def text(self) -> str:
         """Return the current text buffer contents."""
-        return "".join(self._chars)
+        return "".join(self._chunks)
+
+    @staticmethod
+    def _is_ignored(sign: Optional[str]) -> bool:
+        if not sign:
+            return True
+        cleaned = sign.strip()
+        return not cleaned or cleaned in IGNORED_SIGNS or cleaned.upper() in ("NO_SIGN", "NONE")
 
     def append_letter(self, letter: Optional[str]) -> bool:
-        """Append a valid stable letter (ignores None or 'Uncertain')."""
-        if not letter or letter == "Uncertain":
+        """Append a valid static letter (preserves contiguous letter spelling)."""
+        if self._is_ignored(letter):
             return False
-        self._chars.append(letter)
+        assert letter is not None
+        cleaned = letter.strip()
+        # Separate a letter from a preceding multi-character word unless already spaced
+        if self._chunks and len(self._chunks[-1].strip()) > 1 and not self.text.endswith(" "):
+            self._chunks.append(f" {cleaned}")
+        else:
+            self._chunks.append(cleaned)
         return True
+
+    def append_word(self, word: Optional[str]) -> bool:
+        """Append a valid dynamic sign word with clean spacing."""
+        if self._is_ignored(word):
+            return False
+        assert word is not None
+        cleaned = word.strip().replace("_", " ")
+        if not cleaned:
+            return False
+        if self._chunks and not self.text.endswith(" "):
+            self._chunks.append(f" {cleaned}")
+        else:
+            self._chunks.append(cleaned)
+        return True
+
+    def append_sign(self, sign: Optional[str]) -> bool:
+        """Append either a single static letter or a multi-character dynamic word."""
+        if self._is_ignored(sign):
+            return False
+        assert sign is not None
+        if len(sign.strip()) == 1:
+            return self.append_letter(sign)
+        return self.append_word(sign)
 
     def backspace(self) -> bool:
         """Remove the last character from the buffer if non-empty."""
-        if not self._chars:
+        current = self.text
+        if not current:
             return False
-        self._chars.pop()
+        updated = current[:-1]
+        self._chunks = [updated] if updated else []
+        return True
+
+    def undo(self) -> bool:
+        """Remove the last appended letter, space, or dynamic word."""
+        if not self._chunks:
+            return False
+        last = self._chunks.pop()
+        # If chunks was flattened by backspace, remove trailing token cleanly
+        if len(self._chunks) == 0 and " " in last.strip():
+            parts = last.rstrip().rsplit(" ", 1)
+            if len(parts) == 2:
+                self._chunks = [parts[0]]
         return True
 
     def insert_space(self) -> None:
-        """Append a space character to the buffer."""
-        self._chars.append(" ")
+        """Append a space character if buffer does not already end with one."""
+        if not self.text.endswith(" "):
+            self._chunks.append(" ")
 
     def clear(self) -> None:
         """Clear all text from the buffer."""
-        self._chars.clear()
+        self._chunks.clear()

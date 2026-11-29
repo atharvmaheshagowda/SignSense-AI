@@ -32,12 +32,15 @@ from src.mode_manager import ModeManager, ModeState, SignMode
 from src.motion_detector import MotionConfig, MotionDetector
 from src.sequence_buffer import SequenceBuffer
 from src.sign_recognizer import (
+    DuplicateSignGuard,
+    IGNORED_SIGNS,
     PredictionResult,
     PredictionSmoother,
     SentenceBuilder,
     SignRecognizer,
     SignRecognizerError,
 )
+from src.speech import SpeechManager
 
 __all__ = [
     "ASL_STATIC_CLASSES",
@@ -52,12 +55,14 @@ __all__ = [
     "DatasetCollector",
     "DatasetCollectorError",
     "DetectedHand",
+    "DuplicateSignGuard",
     "DynamicDatasetCollector",
     "DynamicDatasetError",
     "DynamicSignRecognizer",
     "DynamicSignRecognizerError",
     "HandDetector",
     "HandDetectorError",
+    "IGNORED_SIGNS",
     "LandmarkFeatureError",
     "ModeManager",
     "ModeState",
@@ -72,6 +77,7 @@ __all__ = [
     "SignMode",
     "SignRecognizer",
     "SignRecognizerError",
+    "SpeechManager",
     "TARGET_SAMPLES_PER_CLASS",
     "extract_landmark_features",
     "initialize_camera",

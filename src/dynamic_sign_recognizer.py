@@ -19,7 +19,8 @@ from src.sign_recognizer import PredictionResult
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DYNAMIC_MODEL_PATH = PROJECT_ROOT / "models" / "dynamic_sign_model.keras"
 DEFAULT_DYNAMIC_METADATA_PATH = PROJECT_ROOT / "models" / "dynamic_sign_metadata.json"
-DEFAULT_DYNAMIC_CONFIDENCE_THRESHOLD = 0.60
+DEFAULT_DYNAMIC_CONFIDENCE_THRESHOLD = 0.65
+BACKGROUND_DYNAMIC_LABELS = frozenset({"NO_SIGN", "NONE"})
 
 
 class DynamicSignRecognizerError(RuntimeError):
@@ -47,6 +48,7 @@ class DynamicSignRecognizer:
         self.confidence_threshold = float(confidence_threshold)
 
         self._model: Any = None
+        self._compiled_infer: Any = None
         self.metadata: Optional[dict[str, Any]] = None
         self.class_labels: Tuple[str, ...] = ()
         self._mean: Optional[np.ndarray] = None
@@ -70,6 +72,7 @@ class DynamicSignRecognizer:
             self._mean = np.asarray(self.metadata["scaling"]["mean"], dtype=np.float32)
             self._scale = np.asarray(self.metadata["scaling"]["scale"], dtype=np.float32)
             self._model = self._load_keras_model(self.model_path)
+            self._compiled_infer = self._build_compiled_infer(self._model)
 
         self.sequence_length = max_len
         self.min_sequence_length = min_len
@@ -169,6 +172,27 @@ class DynamicSignRecognizer:
         batch[0, : len(clipped), :] = clipped
         return batch
 
+    @staticmethod
+    def _build_compiled_infer(model: Any) -> Any:
+        if not (callable(model) and isinstance(getattr(model, "layers", None), list)):
+            return None
+        import tensorflow as tf
+
+        @tf.function(reduce_retracing=True)
+        def _infer(inputs: tf.Tensor) -> tf.Tensor:
+            return model(inputs, training=False)
+
+        return _infer
+
+    def _run_model_forward(self, model_input: np.ndarray) -> np.ndarray:
+        """Run compiled tf.function forward pass for Keras models, or fallback to predict()."""
+        if self._compiled_infer is not None:
+            return np.asarray(self._compiled_infer(model_input).numpy(), dtype=np.float64)[0]
+        if callable(self._model) and isinstance(getattr(self._model, "layers", None), list):
+            out = self._model(model_input, training=False)
+            return np.asarray(out, dtype=np.float64)[0]
+        return np.asarray(self._model.predict(model_input, verbose=0), dtype=np.float64)[0]
+
     def predict_sequence(self) -> PredictionResult:
         """Predict from the buffered landmark sequence without fabricating outputs."""
         if not self.is_trained:
@@ -191,10 +215,21 @@ class DynamicSignRecognizer:
 
         try:
             model_input = self.prepare_model_input()
-            probs = np.asarray(self._model.predict(model_input, verbose=0)[0], dtype=np.float64)
+            probs = self._run_model_forward(model_input)
             best_idx = int(np.argmax(probs))
             best_prob = float(probs[best_idx])
             raw_label = self.class_labels[best_idx]
+
+            # NO_SIGN is a background/rejection class: never report as a valid word.
+            if raw_label in BACKGROUND_DYNAMIC_LABELS:
+                return PredictionResult(
+                    label="NO_SIGN",
+                    raw_label=raw_label,
+                    score=best_prob,
+                    score_type="probability",
+                    is_confident=False,
+                )
+
             confident = best_prob >= self.confidence_threshold
             return PredictionResult(
                 label=raw_label if confident else "Uncertain",

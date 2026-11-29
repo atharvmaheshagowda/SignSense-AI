@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Optional, Sequence
+from typing import Deque, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -22,12 +24,14 @@ from src.dynamic_sign_recognizer import DynamicSignRecognizer, DynamicSignRecogn
 from src.hand_detector import DetectedHand, HandDetector, HandDetectorError
 from src.mode_manager import ModeManager, SignMode
 from src.sign_recognizer import (
+    DuplicateSignGuard,
     PredictionResult,
     PredictionSmoother,
     SentenceBuilder,
     SignRecognizer,
     SignRecognizerError,
 )
+from src.speech import SpeechManager
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,8 @@ class FrameState:
     recording_message: str = ""
     recording_saved_path: Optional[str] = None
     recording_error: bool = False
+    inference_ms: float = 0.0
+    auto_committed_word: Optional[str] = None
 
 
 class RecognitionSession:
@@ -61,35 +67,68 @@ class RecognitionSession:
         recognizer: Optional[SignRecognizer] = None,
         detector: Optional[HandDetector] = None,
         smoother: Optional[PredictionSmoother] = None,
+        dynamic_smoother: Optional[PredictionSmoother] = None,
+        duplicate_guard: Optional[DuplicateSignGuard] = None,
         sentence_builder: Optional[SentenceBuilder] = None,
         dynamic_recognizer: Optional[DynamicSignRecognizer] = None,
         mode_manager: Optional[ModeManager] = None,
         dynamic_collector: Optional[DynamicDatasetCollector] = None,
+        speech_manager: Optional[SpeechManager] = None,
+        dynamic_inference_interval: float = 0.20,
+        auto_speak: bool = False,
         camera_index: int = 0,
     ) -> None:
         self.camera_index = camera_index
         self.recognizer = recognizer or SignRecognizer()
         self._detector = detector
         self.smoother = smoother or PredictionSmoother(window_size=8, min_consensus=5)
+        self.dynamic_smoother = dynamic_smoother or PredictionSmoother(
+            window_size=5, min_consensus=3
+        )
+        self.duplicate_guard = duplicate_guard or DuplicateSignGuard(cooldown_seconds=1.5)
         self.sentence_builder = sentence_builder or SentenceBuilder()
         self.dynamic_recognizer = dynamic_recognizer or DynamicSignRecognizer()
         self.mode_manager = mode_manager or ModeManager()
         self.dynamic_collector = dynamic_collector or DynamicDatasetCollector()
+        self.speech_manager = speech_manager or SpeechManager()
+
+        self.dynamic_inference_interval = max(0.0, float(dynamic_inference_interval))
+        self.auto_speak = bool(auto_speak)
 
         self._cap: Optional[cv2.VideoCapture] = None
         self._prev_time: Optional[float] = None
         self._fps: float = 0.0
+        self._last_dynamic_infer_time: float = float("-inf")
+        self._last_dynamic_prediction: Optional[PredictionResult] = None
+        self._static_latencies_ms: Deque[float] = deque(maxlen=30)
+        self._dynamic_latencies_ms: Deque[float] = deque(maxlen=30)
 
     @property
     def is_running(self) -> bool:
         """Return True if the webcam is currently active."""
         return self._cap is not None and self._cap.isOpened()
 
+    @property
+    def average_static_latency_ms(self) -> float:
+        if not self._static_latencies_ms:
+            return 0.0
+        return float(sum(self._static_latencies_ms) / len(self._static_latencies_ms))
+
+    @property
+    def average_dynamic_latency_ms(self) -> float:
+        if not self._dynamic_latencies_ms:
+            return 0.0
+        return float(sum(self._dynamic_latencies_ms) / len(self._dynamic_latencies_ms))
+
     def set_mode(self, mode: SignMode | str) -> None:
         """Switch recognition mode and clear incompatible prediction/sequence buffers."""
         self.mode_manager.set_mode(mode)
         self.smoother.reset()
+        self.dynamic_smoother.reset()
+        self.duplicate_guard.notify_reset()
         self.dynamic_recognizer.reset()
+        self._last_dynamic_prediction = None
+        self._last_dynamic_infer_time = float("-inf")
 
     def start_camera(self) -> None:
         """Initialize detector (if needed) and open the webcam once."""
@@ -103,7 +142,11 @@ class RecognitionSession:
         self._prev_time = time.perf_counter()
         self._fps = 0.0
         self.smoother.reset()
+        self.dynamic_smoother.reset()
+        self.duplicate_guard.clear()
         self.dynamic_recognizer.reset()
+        self._last_dynamic_prediction = None
+        self._last_dynamic_infer_time = float("-inf")
 
     def stop_camera(self) -> None:
         """Stop the webcam and reset transient prediction state."""
@@ -114,14 +157,20 @@ class RecognitionSession:
         self._prev_time = None
         self._fps = 0.0
         self.smoother.reset()
+        self.dynamic_smoother.reset()
+        self.duplicate_guard.clear()
         self.dynamic_recognizer.reset()
+        self._last_dynamic_prediction = None
+        self._last_dynamic_infer_time = float("-inf")
 
     def start_dynamic_recording(self, label: str) -> str:
         """Start recording a dynamic sign sample if the camera is active."""
         if not self.is_running:
             raise DynamicDatasetError("Start the camera before recording a dynamic sample.")
         self.smoother.reset()
+        self.dynamic_smoother.reset()
         self.dynamic_recognizer.reset()
+        self._last_dynamic_prediction = None
         return self.dynamic_collector.start_recording(label)
 
     def stop_dynamic_recording(self) -> str:
@@ -130,8 +179,9 @@ class RecognitionSession:
         return str(saved_path)
 
     def shutdown(self) -> None:
-        """Release camera and MediaPipe detector resources safely."""
+        """Release camera, speech synthesizer, and MediaPipe detector safely."""
         self.stop_camera()
+        self.speech_manager.shutdown()
         if self._detector is not None:
             self._detector.close()
             self._detector = None
@@ -204,32 +254,74 @@ class RecognitionSession:
                 recording_error=rec_error,
             )
 
+        inference_ms = 0.0
+        auto_committed_word: Optional[str] = None
+
         if hands:
             mode_state = self.mode_manager.update(hands[0].landmarks, timestamp=now)
             if mode_state.mode_changed:
                 if mode_state.active_mode == SignMode.DYNAMIC:
                     self.smoother.reset()
+                    self._last_dynamic_prediction = None
+                    self._last_dynamic_infer_time = float("-inf")
                 else:
+                    self.dynamic_smoother.reset()
                     self.dynamic_recognizer.reset()
+                    self._last_dynamic_prediction = None
 
             if mode_state.active_mode == SignMode.STATIC:
                 try:
+                    t_inf0 = time.perf_counter()
                     prediction = self.recognizer.predict_landmarks(hands[0].landmarks)
+                    inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                    self._static_latencies_ms.append(inference_ms)
                     stable_label = self.smoother.update(prediction.label)
                 except SignRecognizerError:
                     stable_label = self.smoother.update(None)
             else:
                 try:
                     self.dynamic_recognizer.push_landmarks(hands[0].landmarks)
-                    prediction = self.dynamic_recognizer.predict_sequence()
-                    stable_label = prediction.label if prediction.is_confident else None
+                    should_run_infer = (
+                        self._last_dynamic_prediction is None
+                        or not self.dynamic_recognizer.sequence_buffer.is_ready
+                        or (now - self._last_dynamic_infer_time) >= self.dynamic_inference_interval
+                    )
+                    if should_run_infer:
+                        t_inf0 = time.perf_counter()
+                        prediction = self.dynamic_recognizer.predict_sequence()
+                        inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                        if self.dynamic_recognizer.is_trained and self.dynamic_recognizer.sequence_buffer.is_ready:
+                            self._dynamic_latencies_ms.append(inference_ms)
+                        self._last_dynamic_prediction = prediction
+                        self._last_dynamic_infer_time = now
+
+                        if prediction.label in ("NO_SIGN", "Uncertain", "Collecting...", "Not Trained"):
+                            if prediction.label == "NO_SIGN":
+                                self.duplicate_guard.notify_reset()
+                            stable_label = self.dynamic_smoother.update(prediction.label)
+                        else:
+                            stable_label = self.dynamic_smoother.update(prediction.label)
+                            if (
+                                stable_label is not None
+                                and self.duplicate_guard.should_accept(stable_label, now=now)
+                            ):
+                                if self.sentence_builder.append_word(stable_label):
+                                    auto_committed_word = stable_label
+                                    if self.auto_speak:
+                                        self.speech_manager.speak(stable_label)
+                    else:
+                        prediction = self._last_dynamic_prediction
+                        stable_label = self.dynamic_smoother.stable_label
                 except DynamicSignRecognizerError:
                     prediction = None
                     stable_label = None
         else:
             mode_state = self.mode_manager.update(None, timestamp=now)
             stable_label = self.smoother.update(None)
+            self.dynamic_smoother.update(None)
+            self.duplicate_guard.notify_reset()
             self.dynamic_recognizer.reset()
+            self._last_dynamic_prediction = None
 
         hand_status = (
             f"Hand detected ({hands[0].handedness})" if hands else "No hand detected"
@@ -242,6 +334,9 @@ class RecognitionSession:
             confidence_text = "-"
         elif prediction is None:
             prediction_status = "Waiting"
+            confidence_text = "-"
+        elif prediction.label == "NO_SIGN":
+            prediction_status = "Ready (No active sign)"
             confidence_text = "-"
         elif prediction.label == "Uncertain":
             prediction_status = "Uncertain"
@@ -267,6 +362,8 @@ class RecognitionSession:
             confidence_text=confidence_text,
             selected_mode=mode_state.selected_mode.value,
             active_mode=mode_state.active_mode.value,
+            inference_ms=inference_ms,
+            auto_committed_word=auto_committed_word,
         )
 
     @staticmethod
@@ -314,6 +411,12 @@ class SignSenseApp:
         self._photo_image: Optional[ImageTk.PhotoImage] = None
         self._latest_stable: Optional[str] = None
         self._startup_error: Optional[str] = None
+        self._state_lock = threading.Lock()
+        self._worker_stop = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+        self._latest_state: Optional[FrameState] = None
+        self._worker_error: Optional[str] = None
+        self._text_dirty: bool = False
 
         if session is not None:
             self.session: Optional[RecognitionSession] = session
@@ -382,6 +485,17 @@ class SignSenseApp:
             pady=5,
         )
         self.fps_label.pack(side="left", padx=(0, 8))
+
+        self.latency_label = tk.Label(
+            metrics_box,
+            text="Infer: 0.0 ms",
+            bg=BG_SURFACE,
+            fg=TEXT_MUTED,
+            font=("Consolas", 10, "bold"),
+            padx=10,
+            pady=5,
+        )
+        self.latency_label.pack(side="left", padx=(0, 8))
 
         self.camera_badge = tk.Label(
             metrics_box,
@@ -614,14 +728,41 @@ class SignSenseApp:
         self.text_box.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 10))
 
         text_btns = tk.Frame(text_card, bg=BG_CARD)
-        text_btns.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
-        for col in range(4):
+        text_btns.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+        for col in range(5):
             text_btns.columnconfigure(col, weight=1)
 
-        self._make_action_btn(text_btns, "Add Letter", self.handle_add_letter, 0, primary=True)
+        self._make_action_btn(text_btns, "Add", self.handle_add_letter, 0, primary=True)
         self._make_action_btn(text_btns, "Backspace", self.handle_backspace, 1)
-        self._make_action_btn(text_btns, "Space", self.handle_insert_space, 2)
-        self._make_action_btn(text_btns, "Clear", self.handle_clear_text, 3)
+        self._make_action_btn(text_btns, "Undo", self.handle_undo, 2)
+        self._make_action_btn(text_btns, "Space", self.handle_insert_space, 3)
+        self._make_action_btn(text_btns, "Clear", self.handle_clear_text, 4)
+
+        speech_row = tk.Frame(text_card, bg=BG_CARD)
+        speech_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+        speech_row.columnconfigure(0, weight=1)
+        speech_row.columnconfigure(1, weight=1)
+
+        self._make_action_btn(speech_row, "Speak Text", self.handle_speak_text, 0, primary=True)
+        self._make_action_btn(speech_row, "Stop Speech", self.handle_stop_speech, 1)
+
+        self.auto_speak_var = tk.BooleanVar(
+            value=self.session.auto_speak if self.session else False
+        )
+        self.auto_speak_chk = tk.Checkbutton(
+            speech_row,
+            text="Auto-Speak",
+            variable=self.auto_speak_var,
+            command=self.handle_toggle_auto_speak,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_SURFACE,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.auto_speak_chk.grid(row=0, column=2, padx=(8, 0))
 
         # Dynamic dataset collection card
         collect_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
@@ -818,6 +959,16 @@ class SignSenseApp:
             self.pred_status_label.config(text=f"Error: {exc}", fg=DANGER_RED)
             return
 
+        with self._state_lock:
+            self._latest_state = None
+            self._worker_error = None
+            self._text_dirty = False
+        self._worker_stop.clear()
+        self._worker_thread = threading.Thread(
+            target=self._capture_worker, name="SignSenseInferenceWorker", daemon=True
+        )
+        self._worker_thread.start()
+
         self.start_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.camera_badge.config(text="LIVE", fg=SUCCESS_GREEN)
@@ -828,8 +979,18 @@ class SignSenseApp:
             self.root.after_cancel(self._after_id)
             self._after_id = None
 
+        self._worker_stop.set()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+        self._worker_thread = None
+
         if self.session is not None:
             self.session.stop_camera()
+
+        with self._state_lock:
+            self._latest_state = None
+            self._worker_error = None
+            self._text_dirty = False
 
         self._latest_stable = None
         self._photo_image = None
@@ -838,6 +999,7 @@ class SignSenseApp:
             text="Camera is stopped.\nClick 'Start Camera' to begin.",
         )
         self.fps_label.config(text="FPS: 0.0", fg=TEXT_MUTED)
+        self.latency_label.config(text="Infer: 0.0 ms", fg=TEXT_MUTED)
         self.camera_badge.config(text="CAMERA OFF", fg=TEXT_MUTED)
         self.hand_status_label.config(text="No hand detected", fg=TEXT_MUTED)
         self.predicted_letter_label.config(text="-", fg=TEXT_PRIMARY, font=("Segoe UI", 52, "bold"))
@@ -850,6 +1012,24 @@ class SignSenseApp:
         self.rec_stop_btn.config(state="disabled")
         self.dynamic_label_combo.config(state="normal")
         self.rec_progress_label.config(text="0.0s / 2.5s  |  0 frames")
+
+    def _capture_worker(self) -> None:
+        """Background worker thread running webcam capture and model inference."""
+        while not self._worker_stop.is_set() and self.session is not None and self.session.is_running:
+            try:
+                state = self.session.process_next_frame()
+            except CameraError as exc:
+                with self._state_lock:
+                    self._worker_error = str(exc)
+                break
+
+            if state is not None:
+                with self._state_lock:
+                    self._latest_state = state
+                    if state.auto_committed_word:
+                        self._text_dirty = True
+
+            time.sleep(0.002)
 
     def _refresh_dynamic_label_count(self) -> None:
         if self.session is None:
@@ -904,17 +1084,23 @@ class SignSenseApp:
         if self.session is None or not self.session.is_running:
             return
 
-        try:
-            state = self.session.process_next_frame()
-        except CameraError as exc:
+        with self._state_lock:
+            err = self._worker_error
+            state = self._latest_state
+            self._latest_state = None
+            text_dirty = self._text_dirty
+            self._text_dirty = False
+
+        if err is not None:
             self.handle_stop_camera()
-            messagebox.showerror("Camera Error", str(exc))
+            messagebox.showerror("Camera Error", err)
             return
 
-        if state is None:
-            return
+        if state is not None:
+            self._render_frame_state(state)
+        if text_dirty:
+            self._refresh_text_box()
 
-        self._render_frame_state(state)
         self._schedule_next_frame()
 
     def _render_frame_state(self, state: FrameState) -> None:
@@ -931,6 +1117,10 @@ class SignSenseApp:
         self.preview_label.config(image=self._photo_image, text="")
 
         self.fps_label.config(text=f"FPS: {state.fps:.1f}", fg=SUCCESS_GREEN)
+        self.latency_label.config(
+            text=f"Infer: {state.inference_ms:.1f} ms",
+            fg=SUCCESS_GREEN if state.inference_ms < 50.0 else WARN_AMBER,
+        )
         self.mode_status_label.config(
             text=f"Selected: {state.selected_mode}  |  Active: {state.active_mode}",
             fg=WARN_AMBER if state.active_mode == SignMode.DYNAMIC.value else ACCENT_BLUE,
@@ -940,9 +1130,12 @@ class SignSenseApp:
             fg=SUCCESS_GREEN if state.hands else WARN_AMBER,
         )
 
-        if state.prediction is None:
+        if state.prediction is None or state.prediction.label == "NO_SIGN":
             self.predicted_letter_label.config(text="-", fg=TEXT_MUTED, font=("Segoe UI", 52, "bold"))
-            self.pred_status_label.config(text=f"Status: {state.prediction_status}", fg=WARN_AMBER)
+            self.pred_status_label.config(
+                text=f"Status: {state.prediction_status}",
+                fg=TEXT_MUTED if state.prediction and state.prediction.label == "NO_SIGN" else WARN_AMBER,
+            )
         elif state.prediction.label == "Not Trained":
             self.predicted_letter_label.config(
                 text="N/A",
@@ -961,19 +1154,20 @@ class SignSenseApp:
             )
             self.pred_status_label.config(text="Status: Below confidence threshold", fg=WARN_AMBER)
         else:
+            display_text = state.prediction.label.replace("_", " ")
+            font_size = 52 if len(display_text) <= 2 else (28 if len(display_text) <= 8 else 22)
             self.predicted_letter_label.config(
-                text=state.prediction.label,
+                text=display_text,
                 fg=SUCCESS_GREEN if state.stable_label else TEXT_PRIMARY,
-                font=("Segoe UI", 52, "bold"),
+                font=("Segoe UI", font_size, "bold"),
             )
             self.pred_status_label.config(
                 text=f"Status: {state.prediction_status}",
                 fg=SUCCESS_GREEN if state.stable_label else ACCENT_BLUE,
             )
 
-        self.stable_label_widget.config(
-            text=f"Stable: {state.stable_label or '-'}"
-        )
+        stable_display = state.stable_label.replace("_", " ") if state.stable_label else "-"
+        self.stable_label_widget.config(text=f"Stable: {stable_display}")
         self.confidence_label.config(text=f"Confidence: {state.confidence_text}")
 
         if state.is_recording:
@@ -1009,13 +1203,19 @@ class SignSenseApp:
     def handle_add_letter(self) -> None:
         if self.session is None:
             return
-        if self.session.sentence_builder.append_letter(self._latest_stable):
+        if self.session.sentence_builder.append_sign(self._latest_stable):
             self._refresh_text_box()
 
     def handle_backspace(self) -> None:
         if self.session is None:
             return
         if self.session.sentence_builder.backspace():
+            self._refresh_text_box()
+
+    def handle_undo(self) -> None:
+        if self.session is None:
+            return
+        if self.session.sentence_builder.undo():
             self._refresh_text_box()
 
     def handle_insert_space(self) -> None:
@@ -1030,10 +1230,31 @@ class SignSenseApp:
         self.session.sentence_builder.clear()
         self._refresh_text_box()
 
+    def handle_speak_text(self) -> None:
+        if self.session is None:
+            return
+        self.session.speech_manager.speak(
+            self.session.sentence_builder.text, interrupt=True
+        )
+
+    def handle_stop_speech(self) -> None:
+        if self.session is None:
+            return
+        self.session.speech_manager.stop()
+
+    def handle_toggle_auto_speak(self) -> None:
+        if self.session is None:
+            return
+        self.session.auto_speak = bool(self.auto_speak_var.get())
+
     def on_close(self) -> None:
+        self._worker_stop.set()
         if self._after_id is not None:
             self.root.after_cancel(self._after_id)
             self._after_id = None
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+        self._worker_thread = None
         if self.session is not None:
             self.session.shutdown()
         self.root.destroy()

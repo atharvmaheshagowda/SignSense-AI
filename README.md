@@ -138,6 +138,17 @@ Launch the polished dark-themed Tkinter desktop application:
   .\.venv\Scripts\python.exe scripts/train_dynamic_model.py
   ```
   Exports `models/dynamic_sign_model.keras`, `models/dynamic_sign_metadata.json`, and evaluation reports/curves in `reports/`.
+- **Phase 7.4 Refinement & Offline Speech**:
+  - `NO_SIGN` is suppressed as a background rejection class (never appended or spoken).
+  - `DuplicateSignGuard` + temporal smoothing prevent repeated commits while allowing re-signing after a pause/reset.
+  - `SpeechManager` provides non-blocking offline Windows Speech Synthesis (`System.Speech`) with **Speak Text**, **Stop Speech**, and **Auto-Speak** controls.
+
+- **Phase 7.5 Validation & Session Evaluation**:
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/validate_signsense.py
+  .\.venv\Scripts\python.exe scripts/evaluate_by_session.py
+  ```
+  Detailed findings and latency benchmarks are saved in `reports/phase7_5_validation_report.md`.
 
 ## Running Tests
 
