@@ -33,7 +33,7 @@
     "validation": 900,
     "test": 900
   },
-  "training_date": "2026-11-28T08:47:11.147892+00:00",
+  "training_date": "2026-12-01T09:02:23.115701+00:00",
   "random_seed": 42,
   "data_leakage_note": "Dataset CSV has no session or recording identifier column; stratified random splitting (70/15/15) was used. Random splitting does not fully eliminate near-duplicate frame leakage across consecutive webcam captures.",
   "validation_metrics": {

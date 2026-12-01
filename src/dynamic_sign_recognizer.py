@@ -155,13 +155,24 @@ class DynamicSignRecognizer:
             raise DynamicSignRecognizerError(f"Invalid landmarks: {exc}") from exc
         self.sequence_buffer.add_frame(features)
 
-    def prepare_model_input(self) -> np.ndarray:
-        """Apply training scaler to buffered frames and post-pad to (1, seq_len, 63)."""
+    def prepare_input_from_array(self, sequence: np.ndarray) -> np.ndarray:
+        """Validate, scale, clip, and post-pad a (N, 63) feature array to (1, seq_len, 63)."""
         if self._mean is None or self._scale is None:
             raise DynamicSignRecognizerError("Dynamic scaling parameters are not loaded.")
 
-        raw = self.sequence_buffer.to_array()
-        scaled = (raw - self._mean) / self._scale
+        arr = np.asarray(sequence, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != NUM_FEATURES:
+            raise DynamicSignRecognizerError(
+                f"Expected sequence shape (N, {NUM_FEATURES}), got {arr.shape}."
+            )
+        if arr.shape[0] < self.min_sequence_length:
+            raise DynamicSignRecognizerError(
+                f"Expected at least {self.min_sequence_length} frames, got {arr.shape[0]}."
+            )
+        if not np.all(np.isfinite(arr)):
+            raise DynamicSignRecognizerError("Sequence features contain NaN or infinite values.")
+
+        scaled = (arr - self._mean) / self._scale
         clipped = scaled[-self.sequence_length :]
 
         batch = np.full(
@@ -171,6 +182,10 @@ class DynamicSignRecognizer:
         )
         batch[0, : len(clipped), :] = clipped
         return batch
+
+    def prepare_model_input(self) -> np.ndarray:
+        """Apply training scaler to buffered frames and post-pad to (1, seq_len, 63)."""
+        return self.prepare_input_from_array(self.sequence_buffer.to_array())
 
     @staticmethod
     def _build_compiled_infer(model: Any) -> Any:
@@ -193,6 +208,69 @@ class DynamicSignRecognizer:
             return np.asarray(out, dtype=np.float64)[0]
         return np.asarray(self._model.predict(model_input, verbose=0), dtype=np.float64)[0]
 
+    def _predict_from_array(self, raw_sequence: np.ndarray) -> PredictionResult:
+        """Shared production prediction contract: scale, pad, forward-pass, validate probs."""
+        model_input = self.prepare_input_from_array(raw_sequence)
+        probs = np.asarray(self._run_model_forward(model_input), dtype=np.float64)
+
+        if probs.ndim != 1 or probs.shape[0] != len(self.class_labels):
+            raise DynamicSignRecognizerError(
+                f"Dynamic model output shape {probs.shape} does not match "
+                f"{len(self.class_labels)} class labels."
+            )
+        if not np.all(np.isfinite(probs)):
+            raise DynamicSignRecognizerError(
+                "Dynamic model output contains NaN or infinite probabilities."
+            )
+        prob_sum = float(np.sum(probs))
+        if np.any(probs < -1e-5) or abs(prob_sum - 1.0) > 0.05:
+            raise DynamicSignRecognizerError(
+                f"Dynamic model output probabilities are invalid (sum={prob_sum:.4f})."
+            )
+
+        best_idx = int(np.argmax(probs))
+        best_prob = float(probs[best_idx])
+        raw_label = self.class_labels[best_idx]
+
+        # NO_SIGN is a background/rejection class: never report as a valid word.
+        if raw_label in BACKGROUND_DYNAMIC_LABELS:
+            return PredictionResult(
+                label="NO_SIGN",
+                raw_label=raw_label,
+                score=best_prob,
+                score_type="probability",
+                is_confident=False,
+            )
+
+        confident = best_prob >= self.confidence_threshold
+        return PredictionResult(
+            label=raw_label if confident else "Uncertain",
+            raw_label=raw_label,
+            score=best_prob,
+            score_type="probability",
+            is_confident=confident,
+        )
+
+    def predict_feature_sequence(
+        self, feature_sequence: Sequence[Sequence[float]] | np.ndarray
+    ) -> PredictionResult:
+        """Predict from an explicit (N, 63) feature sequence using production preprocessing."""
+        if not self.is_trained:
+            return PredictionResult(
+                label="Not Trained",
+                raw_label="Dynamic model not trained yet",
+                score=None,
+                score_type="none",
+                is_confident=False,
+            )
+        try:
+            arr = np.asarray(feature_sequence, dtype=np.float32)
+            return self._predict_from_array(arr)
+        except DynamicSignRecognizerError:
+            raise
+        except Exception as exc:
+            raise DynamicSignRecognizerError(f"Dynamic inference failed: {exc}") from exc
+
     def predict_sequence(self) -> PredictionResult:
         """Predict from the buffered landmark sequence without fabricating outputs."""
         if not self.is_trained:
@@ -214,30 +292,7 @@ class DynamicSignRecognizer:
             )
 
         try:
-            model_input = self.prepare_model_input()
-            probs = self._run_model_forward(model_input)
-            best_idx = int(np.argmax(probs))
-            best_prob = float(probs[best_idx])
-            raw_label = self.class_labels[best_idx]
-
-            # NO_SIGN is a background/rejection class: never report as a valid word.
-            if raw_label in BACKGROUND_DYNAMIC_LABELS:
-                return PredictionResult(
-                    label="NO_SIGN",
-                    raw_label=raw_label,
-                    score=best_prob,
-                    score_type="probability",
-                    is_confident=False,
-                )
-
-            confident = best_prob >= self.confidence_threshold
-            return PredictionResult(
-                label=raw_label if confident else "Uncertain",
-                raw_label=raw_label,
-                score=best_prob,
-                score_type="probability",
-                is_confident=confident,
-            )
+            return self._predict_from_array(self.sequence_buffer.to_array())
         except DynamicSignRecognizerError:
             raise
         except Exception as exc:

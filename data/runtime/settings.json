@@ -1,0 +1,15 @@
+{
+  "default_mode": "AUTO",
+  "camera_index": 0,
+  "static_confidence_threshold": 0.6,
+  "dynamic_confidence_threshold": 0.65,
+  "static_smoothing_window": 8,
+  "dynamic_smoothing_window": 5,
+  "duplicate_cooldown_seconds": 1.5,
+  "dynamic_inference_interval_seconds": 0.2,
+  "motion_enter_threshold": 0.025,
+  "motion_exit_threshold": 0.012,
+  "auto_speak": true,
+  "speech_rate": 0,
+  "mirror_camera": true
+}

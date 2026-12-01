@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+:root {
+  --ss-bg-root: #171615;
+  --ss-bg-card: #22201E;
+  --ss-bg-inset: #1B1918;
+  --ss-border: #33302D;
+  --ss-text-primary: #F3F1ED;
+  --ss-text-secondary: #A39D95;
+  --ss-accent: #D97736;
+  --ss-accent-hover: #C4672A;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--ss-bg-root);
+    color: var(--ss-text-primary);
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+
+  * {
+    border-color: var(--ss-border);
+  }
+}
+
+.ss-panel {
+  background-color: var(--ss-bg-card);
+  border: 1px solid var(--ss-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.ss-surface-inset {
+  background-color: var(--ss-bg-inset);
+  border: 1px solid var(--ss-border);
+}
+
+.ss-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.ss-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ss-scrollbar::-webkit-scrollbar-thumb {
+  background: #3B3734;
+  border-radius: 9999px;
+}
