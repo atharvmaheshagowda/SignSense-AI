@@ -1,323 +1,272 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { motion } from 'motion/react';
+import { RefreshCw, ShieldCheck } from 'lucide-react';
+import { getHistory } from '../services/historyApi';
 import {
-  Activity,
-  ArrowRight,
-  Cpu,
-  Database,
-  Hand,
-  RefreshCw,
-  ShieldCheck,
-  Video,
-  Volume2,
-} from 'lucide-react';
-import {
+  getAnalytics,
   getOverviewSummary,
+  type AnalyticsResponse,
   type OverviewSummaryResponse,
+  type SystemStatusResponse,
 } from '../services/systemApi';
-import type { PageId } from '../types/signSense';
+import type { HistoryEntry, PageId } from '../types/signSense';
 import { Button } from '../components/ui/Button';
-import { Card, CardHeader } from '../components/ui/Card';
 import { LoadingState } from '../components/ui/LoadingState';
 import { StatusBadge } from '../components/ui/StatusBadge';
+import { OverviewDatasetCard } from '../components/overview/OverviewDatasetCard';
+import { OverviewKeyStats } from '../components/overview/OverviewKeyStats';
+import { OverviewModelCards } from '../components/overview/OverviewModelCards';
+import { OverviewQuickActionsCard } from '../components/overview/OverviewQuickActionsCard';
+import { OverviewReadinessStrip } from '../components/overview/OverviewReadinessStrip';
+import { OverviewRecentActivityCard } from '../components/overview/OverviewRecentActivityCard';
 
 interface OverviewPageProps {
   onNavigate: (page: PageId) => void;
   backendConnected: boolean;
+  liveSystemStatus?: SystemStatusResponse | null;
+  cameraActive?: boolean;
+  handDetectorActive?: boolean;
+  handDetectorError?: string | null;
 }
 
 export function OverviewPage({
   onNavigate,
   backendConnected,
+  liveSystemStatus = null,
+  cameraActive = false,
+  handDetectorActive = false,
+  handDetectorError = null,
 }: OverviewPageProps) {
-  const [overview, setOverview] = useState<OverviewSummaryResponse | null>(
-    null
-  );
+  const [overview, setOverview] = useState<OverviewSummaryResponse | null>(null);
+  const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const loadOverview = useCallback(async (showSpinner = false) => {
+  const loadDashboard = useCallback(async (showSpinner = false) => {
     if (showSpinner) setLoading(true);
+    setRefreshing(true);
     try {
-      const next = await getOverviewSummary();
-      setOverview(next);
+      const [overviewRes, analyticsRes, historyRes] = await Promise.all([
+        getOverviewSummary(),
+        getAnalytics(),
+        getHistory({ limit: 8 }),
+      ]);
+      setOverview(overviewRes);
+      setAnalytics(analyticsRes);
+      setHistoryEntries(historyRes.entries);
     } catch {
       setOverview(null);
+      setAnalytics(null);
+      setHistoryEntries([]);
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
     const t = globalThis.setTimeout(() => {
-      void loadOverview(true);
+      void loadDashboard(true);
     }, 0);
     return () => globalThis.clearTimeout(t);
-  }, [loadOverview, backendConnected]);
+  }, [loadDashboard, backendConnected]);
 
+  const effectiveSystem = liveSystemStatus ?? overview?.system ?? null;
   const staticModel = overview?.models.find((m) => m.id === 'static-svm');
   const dynamicModel = overview?.models.find((m) => m.id === 'dynamic-lstm');
 
+  const keyStats = useMemo(() => {
+    const staticSamples =
+      analytics?.static_dataset_samples ?? overview?.static_dataset_samples ?? null;
+    const dynamicSamples =
+      analytics?.dynamic_dataset_samples ?? overview?.dynamic_dataset_samples ?? null;
+    const totalValidSamples =
+      staticSamples !== null && dynamicSamples !== null
+        ? staticSamples + dynamicSamples
+        : null;
+
+    const supportedStaticClasses =
+      staticModel && staticModel.classes.length > 0
+        ? staticModel.classes.length
+        : overview?.supported_static_labels ?? null;
+
+    const trainedDynamicClasses = dynamicModel
+      ? dynamicModel.loaded
+        ? dynamicModel.classes.length
+        : 0
+      : null;
+
+    const staticAcc = staticModel?.metrics?.test_accuracy ?? null;
+    const dynamicAcc = dynamicModel?.metrics?.test_accuracy ?? null;
+    const evaluationAccuracy =
+      staticAcc !== null && dynamicAcc !== null
+        ? (staticAcc + dynamicAcc) / 2
+        : staticAcc ?? dynamicAcc ?? null;
+
+    const accuracyParts: string[] = [];
+    if (staticAcc !== null) accuracyParts.push(`SVM ${(staticAcc * 100).toFixed(1)}%`);
+    if (dynamicAcc !== null) accuracyParts.push(`LSTM ${(dynamicAcc * 100).toFixed(1)}%`);
+    const accuracyDetail =
+      accuracyParts.length > 0
+        ? `${accuracyParts.join(' · ')} (same-session split)`
+        : 'No evaluation report';
+
+    const accuracyLimitationNote = [
+      staticModel?.notes ? `Static SVM: ${staticModel.notes}` : null,
+      dynamicModel?.notes ? `Dynamic LSTM: ${dynamicModel.notes}` : null,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const avgLatencyMs = analytics?.runtime_latency.avg_end_to_end_ms ?? null;
+    const latencyDetail =
+      analytics && analytics.runtime_latency.sample_count > 0
+        ? `Across ${analytics.runtime_latency.sample_count} live frames`
+        : 'Run Live Recognition to measure';
+
+    return {
+      totalValidSamples,
+      staticSamples,
+      dynamicSamples,
+      supportedStaticClasses,
+      trainedDynamicClasses,
+      evaluationAccuracy,
+      accuracyDetail,
+      accuracyLimitationNote,
+      avgLatencyMs,
+      latencyDetail,
+    };
+  }, [analytics, overview, staticModel, dynamicModel]);
+
+  const systemHealthy = Boolean(
+    backendConnected &&
+      effectiveSystem?.static_model.available &&
+      effectiveSystem?.static_model.ready &&
+      effectiveSystem?.hand_detector.available &&
+      !handDetectorError
+  );
+
+  const currentMode = overview?.recognition.selected_mode ?? null;
+
   return (
-    <div className="space-y-6">
-      <Card className="p-6 sm:p-7">
-        <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-center">
-          <div className="max-w-2xl">
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge tone="green">
-                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                100% Offline Local Inference
-              </StatusBadge>
-              <StatusBadge tone={backendConnected ? 'accent' : 'amber'} dot>
-                {backendConnected ? 'FastAPI Engine Connected' : 'Backend Offline'}
-              </StatusBadge>
-            </div>
-            <h2 className="mt-3 text-2xl font-bold tracking-tight text-[#F3F1ED] sm:text-3xl">
-              SignSense AI Control Studio
-            </h2>
-            <p className="mt-2 text-sm leading-relaxed text-[#A39D95]">
-              Offline American Sign Language desktop system powered by MediaPipe
-              HandLandmarker, Scikit-learn SVM, TensorFlow Keras LSTM, and
-              Windows System.Speech synthesis.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-3 shrink-0">
-            <Button
-              variant="primary"
-              size="lg"
-              icon={<Video className="h-4 w-4" />}
-              onClick={() => onNavigate('live')}
-            >
-              Open Live Recognition
-            </Button>
-            <Button
-              variant="secondary"
-              size="lg"
-              icon={<Database className="h-4 w-4" />}
-              onClick={() => onNavigate('dataset')}
-            >
-              Collect Dataset
-            </Button>
-          </div>
+    <div className="space-y-3.5">
+      {/* Compact Dashboard Status Strip */}
+      <section className="ss-panel rounded-[16px] px-4.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          <StatusBadge tone="green">
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            100% Offline Local Engine
+          </StatusBadge>
+          <StatusBadge
+            tone={backendConnected ? 'green' : 'amber'}
+            dot
+            pulse={backendConnected}
+          >
+            {backendConnected ? 'FastAPI Connected' : 'Backend Offline'}
+          </StatusBadge>
+          <StatusBadge tone={systemHealthy ? 'accent' : 'amber'}>
+            {!backendConnected
+              ? 'System Unavailable'
+              : systemHealthy
+                ? 'System Ready'
+                : 'System Attention'}
+          </StatusBadge>
+          {backendConnected && currentMode && (
+            <StatusBadge tone="neutral">Mode: {currentMode}</StatusBadge>
+          )}
         </div>
-      </Card>
+
+        <Button
+          variant="ghost"
+          size="sm"
+          loading={refreshing}
+          icon={<RefreshCw className="h-3.5 w-3.5" />}
+          onClick={() => void loadDashboard(false)}
+          title="Refresh overview metrics from backend"
+        >
+          Refresh
+        </Button>
+      </section>
 
       {loading && !overview ? (
-        <Card className="p-6">
-          <LoadingState label="Fetching live overview from local FastAPI backend..." />
-        </Card>
+        <section className="ss-panel rounded-[18px] p-6">
+          <LoadingState label="Loading local backend overview, model evaluations, and dataset stats..." />
+        </section>
       ) : (
-        <>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <Card className="p-5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-[#A39D95]">
-                  Static Alphabet Model
-                </span>
-                <Hand className="h-4 w-4 text-[#D97736]" aria-hidden="true" />
-              </div>
-              <p className="mt-2 text-2xl font-bold text-[#F3F1ED]">
-                {overview ? `${overview.supported_static_labels} Classes` : '—'}
-              </p>
-              <p className="mt-1 text-xs text-[#A39D95]">
-                {overview
-                  ? `${staticModel?.loaded ? 'Loaded' : 'Not loaded'} · ${overview.static_dataset_samples.toLocaleString()} CSV rows`
-                  : 'Unavailable (backend offline)'}
-              </p>
-            </Card>
+        <motion.div
+          initial={{ opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.16 }}
+          className="space-y-3.5"
+        >
+          {/* ROW 1: System Readiness (5 compact cards) */}
+          <OverviewReadinessStrip
+            backendConnected={backendConnected}
+            systemStatus={effectiveSystem}
+            cameraActive={
+              cameraActive || Boolean(overview?.recognition.camera_running)
+            }
+            handDetectorActive={
+              handDetectorActive ||
+              Boolean(
+                overview?.recognition.camera_running &&
+                  overview.recognition.hand_detected &&
+                  (overview.recognition.landmarks?.length ?? 0) >= 21
+              )
+            }
+            handDetectorError={handDetectorError}
+          />
 
-            <Card className="p-5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-[#A39D95]">
-                  Dynamic Sequence Model
-                </span>
-                <Cpu className="h-4 w-4 text-[#D97736]" aria-hidden="true" />
-              </div>
-              <p className="mt-2 text-2xl font-bold text-[#F3F1ED]">
-                {overview ? `${overview.supported_dynamic_labels} Classes` : '—'}
-              </p>
-              <p className="mt-1 text-xs text-[#A39D95]">
-                {overview
-                  ? `${dynamicModel?.loaded ? 'Loaded' : 'Not loaded'} · ${overview.dynamic_dataset_samples} JSON recordings`
-                  : 'Unavailable (backend offline)'}
-              </p>
-            </Card>
+          {/* ROW 2: Key Statistics (5 compact KPI cards) */}
+          <OverviewKeyStats
+            totalValidSamples={keyStats.totalValidSamples}
+            staticSamples={keyStats.staticSamples}
+            dynamicSamples={keyStats.dynamicSamples}
+            supportedStaticClasses={keyStats.supportedStaticClasses}
+            trainedDynamicClasses={keyStats.trainedDynamicClasses}
+            evaluationAccuracy={keyStats.evaluationAccuracy}
+            accuracyDetail={keyStats.accuracyDetail}
+            accuracyLimitationNote={keyStats.accuracyLimitationNote}
+            avgLatencyMs={keyStats.avgLatencyMs}
+            latencyDetail={keyStats.latencyDetail}
+          />
 
-            <Card className="p-5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-[#A39D95]">
-                  Camera & Recognition State
-                </span>
-                <Video className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-              </div>
-              <p className="mt-2 text-2xl font-bold text-[#F3F1ED]">
-                {overview
-                  ? overview.recognition.camera_running
-                    ? `${overview.recognition.fps.toFixed(1)} FPS`
-                    : 'Idle'
-                  : '—'}
-              </p>
-              <p className="mt-1 text-xs text-[#A39D95]">
-                {overview
-                  ? `Mode ${overview.recognition.selected_mode} · ${overview.system.camera.detail}`
-                  : 'Unavailable (backend offline)'}
-              </p>
-            </Card>
+          {/* ROW 3: Left Model Overview + Right Dataset Overview */}
+          <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
+            <OverviewModelCards
+              staticModel={staticModel}
+              dynamicModel={dynamicModel}
+              onNavigate={onNavigate}
+            />
 
-            <Card className="p-5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-[#A39D95]">
-                  Speech & Persisted Events
-                </span>
-                <Volume2 className="h-4 w-4 text-[#D97736]" aria-hidden="true" />
-              </div>
-              <p className="mt-2 text-2xl font-bold text-[#F3F1ED]">
-                {overview ? `${overview.total_history_events} Events` : '—'}
-              </p>
-              <p className="mt-1 text-xs text-[#A39D95]">
-                {overview
-                  ? overview.system.speech_engine.detail
-                  : 'Unavailable (backend offline)'}
-              </p>
-            </Card>
+            <OverviewDatasetCard
+              backendConnected={backendConnected}
+              staticSamples={keyStats.staticSamples}
+              staticClassesCount={keyStats.supportedStaticClasses}
+              dynamicSamples={keyStats.dynamicSamples}
+              dynamicLabelCounts={analytics?.dynamic_label_counts ?? {}}
+              dynamicSessionCounts={analytics?.dynamic_session_counts ?? {}}
+              onNavigate={onNavigate}
+            />
           </div>
 
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <Card className="p-5">
-              <CardHeader
-                title="Local System Readiness"
-                subtitle="Verified runtime status from backend components"
-                action={
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon={<RefreshCw className="h-3.5 w-3.5" />}
-                    onClick={() => void loadOverview(false)}
-                  >
-                    Refresh
-                  </Button>
-                }
-              />
-              {overview ? (
-                <ul className="mt-4 space-y-2.5 text-xs">
-                  {[
-                    {
-                      label: 'HandLandmarker',
-                      comp: overview.system.hand_detector,
-                    },
-                    {
-                      label: 'Static SVM Classifier',
-                      comp: overview.system.static_model,
-                    },
-                    {
-                      label: 'Dynamic LSTM Classifier',
-                      comp: overview.system.dynamic_model,
-                    },
-                    {
-                      label: 'Camera Device',
-                      comp: overview.system.camera,
-                    },
-                    {
-                      label: 'Offline Windows Speech',
-                      comp: overview.system.speech_engine,
-                    },
-                  ].map((row) => (
-                    <li
-                      key={row.label}
-                      className="flex items-center justify-between rounded-lg ss-surface-inset p-3"
-                    >
-                      <div>
-                        <p className="font-medium text-[#F3F1ED]">{row.label}</p>
-                        <p className="text-[#A39D95]">{row.comp.detail}</p>
-                      </div>
-                      <StatusBadge
-                        tone={
-                          row.comp.ready
-                            ? 'green'
-                            : row.comp.available
-                              ? 'amber'
-                              : 'red'
-                        }
-                      >
-                        {row.comp.ready
-                          ? 'Ready'
-                          : row.comp.available
-                            ? 'Available'
-                            : 'Missing'}
-                      </StatusBadge>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-4 text-xs text-[#857F78]">
-                  Start the local FastAPI backend server to inspect component readiness.
-                </p>
-              )}
-            </Card>
+          {/* ROW 4: Left Recent Recognition Activity + Right Quick Actions */}
+          <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
+            <OverviewRecentActivityCard
+              backendConnected={backendConnected}
+              entries={
+                historyEntries.length > 0
+                  ? historyEntries
+                  : overview?.recent_history ?? []
+              }
+              totalEvents={overview?.total_history_events ?? null}
+              onNavigate={onNavigate}
+            />
 
-            <Card className="p-5 flex flex-col justify-between">
-              <div>
-                <CardHeader
-                  title="Recent Committed Recognition Events"
-                  subtitle="Latest saved events from local persistent history"
-                  action={
-                    <StatusBadge tone="neutral">
-                      <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-                      {overview ? overview.total_history_events : '—'} Total
-                    </StatusBadge>
-                  }
-                />
-                {!overview ? (
-                  <p className="mt-4 text-xs text-[#857F78]">
-                    Unavailable while backend is disconnected.
-                  </p>
-                ) : overview.recent_history.length === 0 ? (
-                  <p className="mt-4 rounded-lg ss-surface-inset p-4 text-xs text-[#A39D95]">
-                    0 committed events recorded yet. Open Live Recognition and sign or add letters/words to start building local history.
-                  </p>
-                ) : (
-                  <ul className="mt-4 space-y-2 text-xs">
-                    {overview.recent_history.map((entry) => (
-                      <li
-                        key={entry.id}
-                        className="flex items-center justify-between rounded-lg ss-surface-inset px-3.5 py-2.5"
-                      >
-                        <div>
-                          <span className="font-semibold text-[#F3F1ED]">
-                            {entry.sign}
-                          </span>
-                          <span className="ml-2 text-[#A39D95]">
-                            {entry.mode} · {entry.pipeline}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[#D97736]">
-                          {entry.confidence !== null
-                            ? `${Math.round(entry.confidence * 100)}%`
-                            : '—'}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-
-              <div className="mt-5 flex justify-end gap-2">
-                <Button
-                  variant="ghost"
-                  icon={<ArrowRight className="h-4 w-4" />}
-                  onClick={() => onNavigate('analytics')}
-                >
-                  Open Analytics
-                </Button>
-                <Button
-                  variant="ghost"
-                  icon={<ArrowRight className="h-4 w-4" />}
-                  onClick={() => onNavigate('training')}
-                >
-                  Inspect Models
-                </Button>
-              </div>
-            </Card>
+            <OverviewQuickActionsCard onNavigate={onNavigate} />
           </div>
-        </>
+        </motion.div>
       )}
     </div>
   );

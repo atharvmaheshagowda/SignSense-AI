@@ -2,6 +2,42 @@
   "version": 1,
   "entries": [
     {
+      "id": "hist_20261202022818_649e96",
+      "timestamp": "2026-12-02T02:28:18.759501+00:00",
+      "sign": "FUCK_ME",
+      "confidence": 0.8389,
+      "mode": "AUTO",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261202021633_951bea",
+      "timestamp": "2026-12-02T02:16:33.505117+00:00",
+      "sign": "HELLO",
+      "confidence": 0.9928,
+      "mode": "AUTO",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261202015827_d2fd04",
+      "timestamp": "2026-12-02T01:58:27.765505+00:00",
+      "sign": "THANK_YOU",
+      "confidence": 0.7012,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261202015818_8e775f",
+      "timestamp": "2026-12-02T01:58:18.351878+00:00",
+      "sign": "HELLO",
+      "confidence": 0.9401,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
       "id": "hist_20261201181207_640157",
       "timestamp": "2026-12-01T18:12:07.100967+00:00",
       "sign": "HELLO",

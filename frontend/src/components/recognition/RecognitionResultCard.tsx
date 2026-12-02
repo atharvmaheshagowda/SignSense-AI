@@ -1,6 +1,6 @@
 import { Volume2 } from 'lucide-react';
 import { ConfidenceBar } from './ConfidenceBar';
-import { HandLandmarkDiagram } from './HandLandmarkDiagram';
+import { HandLandmarkIllustration } from './HandLandmarkIllustration';
 
 interface RecognitionResultCardProps {
   effectiveLabel: string;
@@ -95,10 +95,10 @@ export function RecognitionResultCard({
         </div>
 
         <div className="shrink-0 flex items-center justify-center">
-          <HandLandmarkDiagram
+          <HandLandmarkIllustration
             landmarks={landmarks}
             handDetected={cameraActive && handDetected}
-            className="h-24 w-24 xl:h-28 xl:w-28"
+            className="h-26 w-26 xl:h-30 xl:w-30"
           />
         </div>
       </div>

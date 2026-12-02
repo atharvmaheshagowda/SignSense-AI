@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { DEFAULT_SETTINGS } from './data/mockData';
 import {
@@ -31,11 +31,59 @@ export function App() {
   const [activePipeline, setActivePipeline] = useState<ActivePipeline>('STATIC');
   const [fps, setFps] = useState<number>(0);
   const [latencyMs, setLatencyMs] = useState<number>(0);
-  const [liveCameraActive, setLiveCameraActive] = useState<boolean>(false);
+  const [headerCameraActive, setHeaderCameraActive] = useState<boolean>(false);
+  const [liveHardware, setLiveHardware] = useState<{
+    cameraRunning: boolean;
+    handDetectorReady: boolean;
+    detectorError: string | null;
+  }>({
+    cameraRunning: false,
+    handDetectorReady: false,
+    detectorError: null,
+  });
   const [settings, setSettings] = useState<SignSenseSettings>(DEFAULT_SETTINGS);
   const { toasts, push, dismiss } = useToast();
   const backend = useBackend();
+  const { connected: backendConnected, refresh: refreshBackend } = backend;
   const syncedInitialSettingsRef = useRef(false);
+  const prevCameraRunningRef = useRef(false);
+
+  const handleHardwareStateChange = useCallback(
+    (next: {
+      cameraRunning: boolean;
+      handDetectorReady: boolean;
+      detectorError: string | null;
+    }) => {
+      setLiveHardware((prev) => {
+        if (
+          prev.cameraRunning === next.cameraRunning &&
+          prev.handDetectorReady === next.handDetectorReady &&
+          prev.detectorError === next.detectorError
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // Refresh backend /api/system/status immediately when camera starts/stops or page switches
+  useEffect(() => {
+    if (!backendConnected) {
+      prevCameraRunningRef.current = false;
+      return;
+    }
+    if (prevCameraRunningRef.current !== liveHardware.cameraRunning) {
+      prevCameraRunningRef.current = liveHardware.cameraRunning;
+      void refreshBackend();
+    }
+  }, [backendConnected, refreshBackend, liveHardware.cameraRunning]);
+
+  useEffect(() => {
+    if (!backendConnected) return;
+    void refreshBackend();
+  }, [activePage, backendConnected, refreshBackend]);
 
   // Restore persisted backend settings once connection comes online
   useEffect(() => {
@@ -84,7 +132,14 @@ export function App() {
       : settings.staticConfidenceThreshold;
 
   const cameraActive =
-    liveCameraActive || Boolean(backend.systemStatus?.camera.ready);
+    headerCameraActive ||
+    liveHardware.cameraRunning ||
+    Boolean(backend.systemStatus?.camera.ready);
+  const sidebarCameraActive =
+    liveHardware.cameraRunning || Boolean(backend.systemStatus?.camera.ready);
+  const handDetectorActive =
+    liveHardware.handDetectorReady ||
+    Boolean(backend.systemStatus?.hand_detector.ready);
 
   return (
     <>
@@ -93,7 +148,10 @@ export function App() {
         onNavigate={setActivePage}
         latencyMs={latencyMs}
         fps={fps}
-        cameraActive={cameraActive}
+        cameraActive={sidebarCameraActive}
+        headerCameraActive={cameraActive}
+        handDetectorActive={handDetectorActive}
+        handDetectorError={liveHardware.detectorError}
         backendConnected={backend.connected}
         backendChecking={backend.checking}
         backendVersion={backend.health?.version ?? null}
@@ -111,6 +169,10 @@ export function App() {
               <OverviewPage
                 onNavigate={setActivePage}
                 backendConnected={backend.connected}
+                liveSystemStatus={backend.systemStatus}
+                cameraActive={sidebarCameraActive}
+                handDetectorActive={handDetectorActive}
+                handDetectorError={liveHardware.detectorError}
               />
             )}
             {activePage === 'live' && (
@@ -127,7 +189,8 @@ export function App() {
                   setFps(nextFps);
                   setLatencyMs(nextLat);
                 }}
-                onCameraActiveChange={setLiveCameraActive}
+                onCameraActiveChange={setHeaderCameraActive}
+                onHardwareStateChange={handleHardwareStateChange}
                 backendConnected={backend.connected}
               />
             )}

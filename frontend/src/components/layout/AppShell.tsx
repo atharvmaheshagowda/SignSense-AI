@@ -10,6 +10,9 @@ interface AppShellProps {
   latencyMs: number;
   fps: number;
   cameraActive?: boolean;
+  headerCameraActive?: boolean;
+  handDetectorActive?: boolean;
+  handDetectorError?: string | null;
   backendConnected: boolean;
   backendChecking: boolean;
   backendVersion?: string | null;
@@ -23,6 +26,9 @@ export function AppShell({
   latencyMs,
   fps,
   cameraActive = false,
+  headerCameraActive,
+  handDetectorActive = false,
+  handDetectorError = null,
   backendConnected,
   backendChecking,
   backendVersion = null,
@@ -43,11 +49,13 @@ export function AppShell({
         backendVersion={backendVersion}
         systemStatus={systemStatus}
         cameraActive={cameraActive}
+        handDetectorActive={handDetectorActive}
+        handDetectorError={handDetectorError}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <MainHeader
           activePage={activePage}
-          cameraActive={cameraActive}
+          cameraActive={headerCameraActive ?? cameraActive}
           latencyMs={latencyMs}
           fps={fps}
           onOpenMobileMenu={() => setMobileOpen(true)}

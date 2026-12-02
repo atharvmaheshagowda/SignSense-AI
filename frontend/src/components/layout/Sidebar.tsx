@@ -15,17 +15,29 @@ interface SidebarProps {
   backendVersion?: string | null;
   systemStatus: SystemStatusResponse | null;
   cameraActive?: boolean;
+  handDetectorActive?: boolean;
+  handDetectorError?: string | null;
 }
 
-function BrandHandMark() {
+function SignSenseBrandMark() {
   return (
     <svg
-      viewBox="0 0 32 32"
-      className="h-8 w-8 text-[#171615]"
-      fill="currentColor"
+      viewBox="0 0 56 56"
+      className="h-11 w-11 shrink-0 select-none"
+      fill="none"
       aria-hidden="true"
     >
-      <path d="M15.6 4.2c.9 0 1.6.7 1.6 1.6v8.4h1.1V5.7c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v9.1h1.1V8.4c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v10.2c0 4.9-3.6 8.8-8.7 8.8-3.5 0-6.5-1.9-7.9-5l-2.6-5.5c-.4-.8-.1-1.7.7-2.1.7-.4 1.6-.1 2.1.6l1.9 3.1V7.3c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v6.9h1.1V5.8c0-.9.7-1.6 1.6-1.6Z" />
+      {/* Freestanding rounded orange 5-finger palm silhouette */}
+      <path
+        d="M8 20.5 C8 18.2 9.8 16.5 11.9 16.5 C14 16.5 15.6 18.2 15.6 20.5 V28.5 H16.8 V12.5 C16.8 10.1 18.6 8.3 20.7 8.3 C22.8 8.3 24.6 10.1 24.6 12.5 V27 H25.8 V10 C25.8 7.6 27.6 5.8 29.7 5.8 C31.8 5.8 33.6 7.6 33.6 10 V27 H34.8 V13.5 C34.8 11.2 36.5 9.5 38.6 9.5 C40.7 9.5 42.4 11.2 42.4 13.5 V31.5 C42.4 32.3 43.1 32.5 43.7 31.6 L46.2 27.5 C47.4 25.5 50 24.9 51.9 26.2 C53.7 27.4 54.1 29.9 52.8 31.9 L44.9 44.1 C41.9 48.7 36.9 51.5 30.8 51.5 H24.5 C15.2 51.5 8 44.2 8 34.8 V20.5 Z"
+        fill="#E07D3A"
+      />
+      {/* Signature palm cutout dot & winged chevron */}
+      <circle cx="29.5" cy="31.5" r="1.4" fill="#171615" />
+      <path
+        d="M21 34.5 C24.5 36.2 29.2 36.4 35.5 33.5 C33 36.6 31.2 38.8 29.8 44.5 C29.5 45.4 28.4 45.4 28 44.5 C26.6 40.5 24.6 38.5 21 34.5 Z"
+        fill="#171615"
+      />
     </svg>
   );
 }
@@ -40,20 +52,20 @@ export function Sidebar({
   backendVersion,
   systemStatus,
   cameraActive = false,
+  handDetectorActive = false,
+  handDetectorError = null,
 }: SidebarProps) {
   const navContent = (
     <div className="flex h-full flex-col justify-between bg-[#171615] border-r border-[#2D2926] px-4 py-4.5 xl:px-5 xl:py-5 overflow-y-auto ss-scrollbar">
       <div>
         <div className="flex items-start justify-between gap-2 pb-5">
           <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] bg-[#D97736] shadow-sm">
-              <BrandHandMark />
-            </div>
+            <SignSenseBrandMark />
             <div className="min-w-0">
-              <p className="text-[20px] font-semibold tracking-tight leading-tight text-[#F3F1ED]">
+              <p className="text-[21px] font-bold tracking-tight leading-tight text-[#F3F1ED]">
                 SignSense AI
               </p>
-              <p className="mt-0.5 text-[12px] text-[#A7A09A] truncate">
+              <p className="mt-0.5 text-[12px] text-[#C4BDB6] truncate">
                 AI-Powered ASL Recognition
               </p>
             </div>
@@ -115,6 +127,8 @@ export function Sidebar({
           backendChecking={backendChecking}
           systemStatus={systemStatus}
           cameraActive={cameraActive}
+          handDetectorActive={handDetectorActive}
+          handDetectorError={handDetectorError}
         />
         <div className="px-1 text-[11.5px] text-[#77716B] flex items-center gap-2">
           <span>{backendVersion ? `v${backendVersion}` : 'Offline Build'}</span>

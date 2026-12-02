@@ -49,6 +49,11 @@ interface LiveRecognitionPageProps {
   ) => void;
   onMetricsChange: (fps: number, latencyMs: number) => void;
   onCameraActiveChange?: (active: boolean) => void;
+  onHardwareStateChange?: (state: {
+    cameraRunning: boolean;
+    handDetectorReady: boolean;
+    detectorError: string | null;
+  }) => void;
   backendConnected: boolean;
 }
 
@@ -64,6 +69,7 @@ export function LiveRecognitionPage({
   onRecordHistory,
   onMetricsChange,
   onCameraActiveChange,
+  onHardwareStateChange,
   backendConnected,
 }: LiveRecognitionPageProps) {
   const [demoMode, setDemoMode] = useState(false);
@@ -165,8 +171,11 @@ export function LiveRecognitionPage({
     ]
   );
 
+  const [wsErrorNotice, setWsErrorNotice] = useState<string | null>(null);
+
   const handleWsErrorEvent = useCallback(
     (message: string) => {
+      setWsErrorNotice(message);
       onNotify('Recognition Warning', message, 'warning');
     },
     [onNotify]
@@ -192,9 +201,38 @@ export function LiveRecognitionPage({
     ? activePipeline
     : liveStatus?.active_pipeline ?? activePipeline;
 
+  const rawLiveErr = !demoMode
+    ? liveStatus?.last_error ?? (isLiveCameraRunning ? null : wsErrorNotice)
+    : null;
+  const detectorError =
+    rawLiveErr && /hand|detector|landmarker|mediapipe/i.test(rawLiveErr)
+      ? rawLiveErr
+      : null;
+  const liveHasLandmarks = Boolean(
+    !demoMode &&
+      liveStatus?.hand_detected &&
+      (liveStatus.landmarks?.length ?? 0) >= 21
+  );
+  const handDetectorLiveReady = Boolean(
+    !demoMode && ((isLiveCameraRunning && !detectorError) || liveHasLandmarks)
+  );
+
   useEffect(() => {
     onCameraActiveChange?.(cameraActive);
   }, [cameraActive, onCameraActiveChange]);
+
+  useEffect(() => {
+    onHardwareStateChange?.({
+      cameraRunning: isLiveCameraRunning,
+      handDetectorReady: handDetectorLiveReady,
+      detectorError,
+    });
+  }, [
+    isLiveCameraRunning,
+    handDetectorLiveReady,
+    detectorError,
+    onHardwareStateChange,
+  ]);
 
   const liveConfidence = liveStatus?.confidence ?? null;
   const rawLabel = demoMode ? demoSample.label : liveStatus?.current_label ?? null;

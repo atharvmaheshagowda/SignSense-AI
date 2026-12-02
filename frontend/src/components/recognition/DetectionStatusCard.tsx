@@ -1,6 +1,6 @@
 import { Activity, Check } from 'lucide-react';
 import type { ActivePipeline, RecognitionMode } from '../../types/signSense';
-import { HandLandmarkDiagram } from './HandLandmarkDiagram';
+import { HandLandmarkIllustration } from './HandLandmarkIllustration';
 
 interface DetectionStatusCardProps {
   cameraActive: boolean;
@@ -58,11 +58,11 @@ export function DetectionStatusCard({
       </div>
 
       <div className="mt-3 flex flex-col gap-4 sm:flex-row sm:items-stretch">
-        <div className="flex items-center justify-center rounded-[12px] border border-[#38332F] bg-[#191716] p-2.5 sm:w-[106px] shrink-0">
-          <HandLandmarkDiagram
+        <div className="flex h-[108px] w-[108px] items-center justify-center rounded-[14px] border border-[#38332F] bg-[#191716] p-2 shrink-0 self-center sm:self-auto">
+          <HandLandmarkIllustration
             landmarks={landmarks}
             handDetected={cameraActive && handDetected}
-            className="h-20 w-20"
+            className="h-full w-full"
           />
         </div>
 
