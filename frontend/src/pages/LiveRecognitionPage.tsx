@@ -1,31 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
-import {
-  Activity,
-  Camera,
-  CameraOff,
-  Delete,
-  FlaskConical,
-  Gauge,
-  Hand,
-  Plus,
-  RotateCcw,
-  Space,
-  Sparkles,
-  Trash2,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SAMPLE_LIVE_PREDICTIONS } from '../data/mockData';
 import { useRecognitionSocket } from '../hooks/useRecognitionSocket';
 import type { ToastTone } from '../hooks/useToast';
 import { ApiError } from '../services/api';
+import { getHistory } from '../services/historyApi';
 import {
   addSentenceSign,
   backspaceSentence,
   clearSentence,
-  getRecognitionStreamUrl,
-  getSpeechStatus,
   insertSentenceSpace,
   setRecognitionMode,
   speakSentence,
@@ -33,17 +15,23 @@ import {
   stopRecognition,
   stopSpeech,
   undoSentence,
+  getSpeechStatus,
   type RecognitionStatusResponse,
 } from '../services/recognitionApi';
+import { getAnalytics, type AnalyticsResponse } from '../services/systemApi';
 import type {
   ActivePipeline,
+  HistoryEntry,
   PredictionSample,
   RecognitionMode,
 } from '../types/signSense';
-import { Button } from '../components/ui/Button';
-import { Card, CardHeader } from '../components/ui/Card';
-import { ModeSelector } from '../components/ui/ModeSelector';
-import { StatusBadge } from '../components/ui/StatusBadge';
+import { CameraFeedCard } from '../components/recognition/CameraFeedCard';
+import { DetectionStatusCard } from '../components/recognition/DetectionStatusCard';
+import { RecentRecognitions } from '../components/recognition/RecentRecognitions';
+import { RecognitionModeSelector } from '../components/recognition/RecognitionModeSelector';
+import { RecognitionResultCard } from '../components/recognition/RecognitionResultCard';
+import { SentenceBuilderCard } from '../components/recognition/SentenceBuilderCard';
+import { SessionStatistics } from '../components/recognition/SessionStatistics';
 
 interface LiveRecognitionPageProps {
   mode: RecognitionMode;
@@ -60,6 +48,7 @@ interface LiveRecognitionPageProps {
     confidence: number
   ) => void;
   onMetricsChange: (fps: number, latencyMs: number) => void;
+  onCameraActiveChange?: (active: boolean) => void;
   backendConnected: boolean;
 }
 
@@ -74,6 +63,7 @@ export function LiveRecognitionPage({
   onNotify,
   onRecordHistory,
   onMetricsChange,
+  onCameraActiveChange,
   backendConnected,
 }: LiveRecognitionPageProps) {
   const [demoMode, setDemoMode] = useState(false);
@@ -83,6 +73,11 @@ export function LiveRecognitionPage({
   const [streamSession, setStreamSession] = useState(1);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState(false);
+
+  // Analytics & history state populated strictly from backend
+  const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
+  const [sessionLatencies, setSessionLatencies] = useState<number[]>([]);
 
   // Demo mode preview state (never used unless user toggles Demo Mode ON)
   const [demoCameraActive, setDemoCameraActive] = useState(true);
@@ -94,6 +89,28 @@ export function LiveRecognitionPage({
 
   const prevCommittedRef = useRef<string | null>(null);
 
+  const loadMetadataAndHistory = useCallback(async () => {
+    if (!backendConnected) return;
+    try {
+      const [analyticsRes, historyRes] = await Promise.all([
+        getAnalytics(),
+        getHistory({ limit: 20 }),
+      ]);
+      setAnalytics(analyticsRes);
+      setHistoryEntries(historyRes.entries);
+    } catch {
+      // Top-level backend monitor handles connectivity notifications
+    }
+  }, [backendConnected]);
+
+  useEffect(() => {
+    if (!backendConnected) return undefined;
+    const timer = globalThis.setTimeout(() => {
+      void loadMetadataAndHistory();
+    }, 0);
+    return () => globalThis.clearTimeout(timer);
+  }, [backendConnected, loadMetadataAndHistory]);
+
   const handleLiveStatusUpdate = useCallback(
     (next: RecognitionStatusResponse) => {
       if (next.selected_mode !== mode) {
@@ -102,16 +119,31 @@ export function LiveRecognitionPage({
       if (next.active_pipeline !== activePipeline) {
         onPipelineChange(next.active_pipeline);
       }
+
+      const running =
+        next.camera_running && next.camera_owner === 'recognition';
+      onCameraActiveChange?.(running);
       onMetricsChange(
-        next.camera_running ? next.fps : 0,
-        next.camera_running ? next.inference_ms : 0
+        running ? next.fps : 0,
+        running ? next.inference_ms : 0
       );
 
-      if (
-        next.committed_sign &&
-        next.committed_sign !== prevCommittedRef.current
-      ) {
+      if (running && next.inference_ms > 0) {
+        setSessionLatencies((prev) => [...prev.slice(-49), next.inference_ms]);
+      }
+
+      if (next.committed_sign && next.committed_sign !== prevCommittedRef.current) {
         prevCommittedRef.current = next.committed_sign;
+        const entry: HistoryEntry = {
+          id: `live-${Date.now()}-${next.committed_sign}`,
+          timestamp: new Date().toISOString(),
+          sign: next.committed_sign,
+          mode: next.selected_mode,
+          pipeline: next.active_pipeline,
+          confidence: next.confidence,
+          spoken: autoSpeak,
+        };
+        setHistoryEntries((prev) => [entry, ...prev].slice(0, 25));
         onRecordHistory?.(
           next.committed_sign,
           next.active_pipeline,
@@ -122,28 +154,29 @@ export function LiveRecognitionPage({
       }
     },
     [
-      activePipeline,
       mode,
-      onMetricsChange,
+      activePipeline,
+      autoSpeak,
       onModeChange,
       onPipelineChange,
+      onCameraActiveChange,
+      onMetricsChange,
       onRecordHistory,
     ]
   );
 
   const handleWsErrorEvent = useCallback(
     (message: string) => {
-      onNotify('Camera / Recognition Alert', message, 'warning');
+      onNotify('Recognition Warning', message, 'warning');
     },
     [onNotify]
   );
 
-  const { wsConnected, wsError, status: liveStatus, applyStatus } =
-    useRecognitionSocket({
-      enabled: !demoMode,
-      onStatusUpdate: handleLiveStatusUpdate,
-      onErrorEvent: handleWsErrorEvent,
-    });
+  const { status: liveStatus, applyStatus } = useRecognitionSocket({
+    enabled: !demoMode,
+    onStatusUpdate: handleLiveStatusUpdate,
+    onErrorEvent: handleWsErrorEvent,
+  });
 
   // Derived view model for Live vs Demo mode
   const isLiveCameraRunning = Boolean(
@@ -158,6 +191,10 @@ export function LiveRecognitionPage({
   const currentPipeline = demoMode
     ? activePipeline
     : liveStatus?.active_pipeline ?? activePipeline;
+
+  useEffect(() => {
+    onCameraActiveChange?.(cameraActive);
+  }, [cameraActive, onCameraActiveChange]);
 
   const liveConfidence = liveStatus?.confidence ?? null;
   const rawLabel = demoMode ? demoSample.label : liveStatus?.current_label ?? null;
@@ -190,25 +227,33 @@ export function LiveRecognitionPage({
         : displayRawLabel ?? '—';
 
   const confidencePercent = demoMode
-    ? Math.round(demoSample.confidence * 100)
+    ? demoSample.confidence * 100
     : liveConfidence !== null
-      ? Math.round(liveConfidence * 100)
+      ? liveConfidence * 100
       : 0;
+
+  const hasConfidence = Boolean(
+    cameraActive &&
+      handDetected &&
+      !isSuppressed &&
+      !isCollecting &&
+      (demoMode || liveConfidence !== null)
+  );
 
   const fpsValue = demoMode
     ? demoCameraActive
       ? 31.0
       : 0
-    : liveStatus?.camera_running
-      ? liveStatus.fps
+    : isLiveCameraRunning
+      ? liveStatus?.fps ?? 0
       : 0;
 
   const latencyValue = demoMode
     ? demoCameraActive
       ? demoSample.latencyMs
       : 0
-    : liveStatus?.camera_running
-      ? liveStatus.inference_ms
+    : isLiveCameraRunning
+      ? liveStatus?.inference_ms ?? 0
       : 0;
 
   const sentenceText = demoMode
@@ -226,6 +271,29 @@ export function LiveRecognitionPage({
           displayRawLabel
       );
 
+  const stabilityBars = useMemo(() => {
+    if (!cameraActive || !handDetected) return 0;
+    if (isSuppressed) return 1;
+    if (isCollecting) return 2;
+    if (isUncertain) return 3;
+    if (demoMode) {
+      return confidencePercent >= 85 ? 6 : 5;
+    }
+    if (liveStatus?.stable_label) {
+      return confidencePercent >= 85 ? 6 : 5;
+    }
+    return 4;
+  }, [
+    cameraActive,
+    handDetected,
+    isSuppressed,
+    isCollecting,
+    isUncertain,
+    demoMode,
+    confidencePercent,
+    liveStatus?.stable_label,
+  ]);
+
   const toggleDemoMode = async () => {
     if (!demoMode) {
       if (isLiveCameraRunning) {
@@ -237,18 +305,23 @@ export function LiveRecognitionPage({
         }
       }
       setDemoMode(true);
-      onMetricsChange(31.0, demoSample.latencyMs);
+      onCameraActiveChange?.(demoCameraActive);
+      onMetricsChange(
+        demoCameraActive ? 31.0 : 0,
+        demoCameraActive ? demoSample.latencyMs : 0
+      );
       onNotify(
         'Demo Mode Enabled',
-        'Showing sample simulation cards instead of live webcam inference.',
+        'Simulated prediction samples active; real webcam released.',
         'info'
       );
     } else {
       setDemoMode(false);
+      onCameraActiveChange?.(false);
       onMetricsChange(0, 0);
       onNotify(
-        'Live Backend Mode Enabled',
-        'Connected to real FastAPI AI recognition pipeline.',
+        'Live Engine Mode Restored',
+        'Reconnecting to local FastAPI recognition worker.',
         'info'
       );
     }
@@ -258,6 +331,7 @@ export function LiveRecognitionPage({
     if (demoMode) {
       const next = !demoCameraActive;
       setDemoCameraActive(next);
+      onCameraActiveChange?.(next);
       onMetricsChange(next ? 31.0 : 0, next ? demoSample.latencyMs : 0);
       onNotify(
         next ? 'Demo preview started' : 'Demo preview stopped',
@@ -274,6 +348,7 @@ export function LiveRecognitionPage({
         const stopped = await stopRecognition();
         applyStatus(stopped);
         onNotify('Camera stopped', 'Webcam released cleanly.', 'info');
+        void loadMetadataAndHistory();
       } else {
         const started = await startRecognition();
         applyStatus(started);
@@ -326,24 +401,6 @@ export function LiveRecognitionPage({
     }
   };
 
-  const handleSelectDemoSample = (sample: PredictionSample) => {
-    setDemoCameraActive(true);
-    setDemoHandDetected(true);
-    setDemoSample(sample);
-    onMetricsChange(31.0, sample.latencyMs);
-    if (mode === 'AUTO') {
-      onPipelineChange(sample.pipeline);
-    }
-    if (
-      sample.pipeline === 'DYNAMIC' &&
-      !sample.isBackground &&
-      !sample.isUncertain &&
-      sample.confidence >= confidenceThreshold
-    ) {
-      appendDemoToken(sample.displayLabel, sample.pipeline, sample.confidence);
-    }
-  };
-
   const appendDemoToken = (
     sign: string,
     pipeline: ActivePipeline,
@@ -368,7 +425,35 @@ export function LiveRecognitionPage({
         (isWord || prevWasWord);
       return [...prev, (needsSpace ? ' ' : '') + sign];
     });
+    const entry: HistoryEntry = {
+      id: `demo-${Date.now()}-${sign}`,
+      timestamp: new Date().toISOString(),
+      sign,
+      mode,
+      pipeline,
+      confidence,
+      spoken: autoSpeak,
+    };
+    setHistoryEntries((prev) => [entry, ...prev].slice(0, 25));
     onRecordHistory?.(sign, pipeline, confidence);
+  };
+
+  const handleSelectDemoSample = (sample: PredictionSample) => {
+    setDemoCameraActive(true);
+    setDemoHandDetected(true);
+    setDemoSample(sample);
+    onMetricsChange(31.0, sample.latencyMs);
+    if (mode === 'AUTO') {
+      onPipelineChange(sample.pipeline);
+    }
+    if (
+      sample.pipeline === 'DYNAMIC' &&
+      !sample.isBackground &&
+      !sample.isUncertain &&
+      sample.confidence >= confidenceThreshold
+    ) {
+      appendDemoToken(sample.displayLabel, sample.pipeline, sample.confidence);
+    }
   };
 
   const handleSentenceAdd = async () => {
@@ -398,6 +483,16 @@ export function LiveRecognitionPage({
     try {
       const updated = await addSentenceSign(candidate);
       applyStatus(updated);
+      const entry: HistoryEntry = {
+        id: `manual-${Date.now()}-${candidate}`,
+        timestamp: new Date().toISOString(),
+        sign: candidate,
+        mode: updated.selected_mode,
+        pipeline: updated.active_pipeline,
+        confidence: updated.confidence,
+        spoken: autoSpeak,
+      };
+      setHistoryEntries((prev) => [entry, ...prev].slice(0, 25));
       onRecordHistory?.(
         candidate,
         updated.active_pipeline,
@@ -482,12 +577,12 @@ export function LiveRecognitionPage({
     }
   };
 
-  const handleSpeakSentence = async () => {
-    const clean = sentenceText.trim();
+  const speakTextValue = async (phrase: string) => {
+    const clean = phrase.trim();
     if (!clean) {
       onNotify(
         'Nothing to speak',
-        'Add a sign to the sentence buffer first.',
+        'Recognize a sign or build a sentence first.',
         'warning'
       );
       return;
@@ -530,7 +625,7 @@ export function LiveRecognitionPage({
     }
   };
 
-  // Poll real Python SpeechManager status while utterance plays in live mode
+  // Poll Python SpeechManager status while speaking in live mode
   useEffect(() => {
     if (demoMode || !speaking) return undefined;
     const poll = globalThis.setInterval(() => {
@@ -589,7 +684,7 @@ export function LiveRecognitionPage({
     };
   });
 
-  // Keyboard shortcuts for sentence builder
+  // Preserve sentence-builder keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -620,441 +715,152 @@ export function LiveRecognitionPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const statusTone = !cameraActive
-    ? 'neutral'
-    : !handDetected
-      ? 'amber'
-      : isSuppressed || isCollecting
-        ? 'neutral'
-        : isUncertain
-          ? 'amber'
-          : 'green';
+  // Derive honest Session Statistics directly from backend analytics & live telemetry
+  const sessionStats = useMemo(() => {
+    if (!analytics) {
+      return {
+        supportedLabels: null,
+        totalSamples: null,
+        testAccuracy: null,
+        avgInferenceMs:
+          sessionLatencies.length > 0
+            ? sessionLatencies.reduce((a, b) => a + b, 0) / sessionLatencies.length
+            : null,
+        accuracyDetail: undefined,
+      };
+    }
 
-  const statusLabel = !cameraActive
-    ? 'Stopped'
-    : !handDetected
-      ? 'No Hand'
-      : isSuppressed
-        ? 'NO_SIGN Suppressed'
-        : isCollecting
-          ? 'Collecting...'
-          : isUncertain
-            ? 'Uncertain'
-            : liveStatus?.status_message ?? 'Stabilized';
+    const loadedModels = analytics.model_metrics.filter((m) => m.loaded);
+    const supportedLabels =
+      loadedModels.length > 0
+        ? loadedModels.reduce((sum, m) => sum + m.classes_count, 0)
+        : analytics.static_class_count > 0
+          ? analytics.static_class_count
+          : null;
+    const totalSamples =
+      analytics.static_dataset_samples + analytics.dynamic_dataset_samples;
+
+    const activeModel =
+      analytics.model_metrics.find((m) =>
+        currentPipeline === 'DYNAMIC' ? m.id === 'dynamic-lstm' : m.id === 'static-svm'
+      ) ?? analytics.model_metrics.find((m) => m.test_accuracy !== null);
+
+    const testAccuracy = activeModel?.test_accuracy ?? null;
+    const accuracyDetail = activeModel
+      ? `${activeModel.name}: ${
+          activeModel.test_accuracy !== null
+            ? `${(activeModel.test_accuracy * 100).toFixed(2)}%`
+            : 'Untrained'
+        }`
+      : undefined;
+
+    const liveAvg =
+      sessionLatencies.length > 0
+        ? sessionLatencies.reduce((a, b) => a + b, 0) / sessionLatencies.length
+        : null;
+    const backendAvg = analytics.runtime_latency.avg_end_to_end_ms;
+    const avgInferenceMs = liveAvg ?? backendAvg ?? null;
+
+    return {
+      supportedLabels,
+      totalSamples,
+      testAccuracy,
+      avgInferenceMs,
+      accuracyDetail,
+    };
+  }, [analytics, currentPipeline, sessionLatencies]);
 
   return (
-    <div className="space-y-5">
-      {/* Top connection / mode strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        {demoMode ? (
-          <>
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge tone="amber" dot>
-                Demo Mode Active
-              </StatusBadge>
-              <span className="text-xs text-[#A39D95]">
-                Simulated sample predictions (real webcam & FastAPI paused).
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-xs text-[#857F78]">Sample:</span>
-              {SAMPLE_LIVE_PREDICTIONS.map((sample) => (
-                <button
-                  key={sample.id}
-                  type="button"
-                  onClick={() => handleSelectDemoSample(sample)}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                    demoSample.id === sample.id && cameraActive && handDetected
-                      ? 'border-[#D97736] bg-[#D97736]/15 text-[#F3F1ED]'
-                      : 'border-[#33302D] bg-[#22201E] text-[#A39D95] hover:text-[#F3F1ED]'
-                  }`}
-                >
-                  {sample.label}
-                </button>
-              ))}
-            </div>
-          </>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge
-              tone={backendConnected ? 'green' : 'amber'}
-              dot
-              pulse={backendConnected}
-            >
-              {backendConnected ? 'AI Engine Online' : 'Backend Disconnected'}
-            </StatusBadge>
-            <StatusBadge
-              tone={wsConnected ? 'green' : 'neutral'}
-              dot
-              pulse={wsConnected}
-            >
-              {wsConnected ? 'WebSocket Live' : 'WebSocket Offline'}
-            </StatusBadge>
-            <span className="text-xs text-[#A39D95]">
-              {wsError
-                ? wsError
-                : liveStatus?.last_error
-                  ? liveStatus.last_error
-                  : liveStatus?.status_message ?? 'Ready for local webcam inference.'}
-            </span>
-          </div>
-        )}
+    <div className="space-y-3.5">
+      {/* Row 1: Camera Feed (left ~54%) + Result & Mode (right ~46%) */}
+      <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-[1.17fr_1fr]">
+        <CameraFeedCard
+          cameraActive={cameraActive}
+          cameraBusy={cameraBusy}
+          cameraOwner={liveStatus?.camera_owner ?? null}
+          backendConnected={backendConnected}
+          handDetected={handDetected}
+          landmarksCount={liveStatus?.landmarks?.length ?? 0}
+          fpsValue={fpsValue}
+          latencyValue={latencyValue}
+          currentPipeline={currentPipeline}
+          streamSession={streamSession}
+          streamError={streamError}
+          onStreamLoad={() => setStreamError(null)}
+          onStreamError={() =>
+            setStreamError(
+              'Preview stream interrupted. Check webcam or backend status.'
+            )
+          }
+          onToggleCamera={() => void handleToggleCamera()}
+          demoMode={demoMode}
+          onToggleDemoMode={() => void toggleDemoMode()}
+          demoSample={demoSample}
+          onSelectDemoSample={handleSelectDemoSample}
+          onToggleDemoHand={() => setDemoHandDetected((prev) => !prev)}
+        />
 
-        <Button
-          variant={demoMode ? 'primary' : 'secondary'}
-          size="sm"
-          icon={<FlaskConical className="h-3.5 w-3.5" />}
-          onClick={() => void toggleDemoMode()}
-        >
-          {demoMode ? 'Exit Demo Mode' : 'Demo Mode'}
-        </Button>
-      </div>
-
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-        {/* Left: Live MJPEG + Landmark Canvas */}
-        <Card className="xl:col-span-7 flex flex-col p-5">
-          <CardHeader
-            title="Live Camera Feed"
-            subtitle={
-              demoMode
-                ? 'Simulated preview viewport'
-                : 'Local MJPEG preview (480x360) · 21 MediaPipe hand landmarks'
-            }
-            action={
-              <StatusBadge
-                tone={cameraActive && handDetected ? 'green' : 'amber'}
-                dot
-                pulse={cameraActive && handDetected}
-              >
-                {!cameraActive
-                  ? 'Camera Stopped'
-                  : handDetected
-                    ? `Hand Detected${
-                        liveStatus?.handedness && !demoMode
-                          ? ` (${liveStatus.handedness})`
-                          : ''
-                      }`
-                    : 'No Hand Detected'}
-              </StatusBadge>
-            }
+        <div className="flex h-full flex-col gap-3.5">
+          <RecognitionResultCard
+            effectiveLabel={effectiveLabel}
+            confidencePercent={confidencePercent}
+            hasConfidence={hasConfidence}
+            cameraActive={cameraActive}
+            handDetected={handDetected}
+            isUncertain={isUncertain}
+            isSuppressed={isSuppressed}
+            isCollecting={isCollecting}
+            landmarks={liveStatus?.landmarks}
+            canSpeak={Boolean(canAddSign || (effectiveLabel !== '—' && !isUncertain))}
+            onSpeakSign={() => void speakTextValue(effectiveLabel)}
           />
 
-          <div className="relative mt-4 aspect-[4/3] w-full max-h-[430px] overflow-hidden rounded-lg border border-[#33302D] bg-[#171615] flex items-center justify-center">
-            {demoMode ? (
-              cameraActive ? (
-                handDetected ? (
-                  <div className="flex flex-col items-center text-center px-6">
-                    <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-[#D97736]/40 bg-[#D97736]/12 text-[#D97736]">
-                      <Hand className="h-8 w-8" aria-hidden="true" />
-                    </div>
-                    <p className="mt-4 text-sm font-medium text-[#F3F1ED]">
-                      Demo Simulation Viewport
-                    </p>
-                    <p className="mt-1 max-w-md text-xs text-[#A39D95]">
-                      Simulating{' '}
-                      <span className="font-semibold text-[#D97736]">
-                        {demoSample.displayLabel}
-                      </span>{' '}
-                      via{' '}
-                      <span className="font-semibold text-[#F3F1ED]">
-                        {currentPipeline}
-                      </span>{' '}
-                      at {demoSample.latencyMs.toFixed(1)} ms latency.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="text-center px-6">
-                    <Hand className="mx-auto h-9 w-9 text-amber-400/80" aria-hidden="true" />
-                    <p className="mt-3 text-sm font-medium text-amber-300">
-                      No hand detected (demo)
-                    </p>
-                  </div>
-                )
-              ) : (
-                <div className="text-center px-6">
-                  <CameraOff className="mx-auto h-10 w-10 text-[#857F78]" aria-hidden="true" />
-                  <p className="mt-3 text-sm font-medium text-[#F3F1ED]">
-                    Demo camera is stopped
-                  </p>
-                </div>
-              )
-            ) : cameraActive ? (
-              <>
-                <img
-                  src={getRecognitionStreamUrl(streamSession)}
-                  alt="Live SignSense AI webcam stream"
-                  className="h-full w-full object-contain select-none"
-                  onLoad={() => setStreamError(null)}
-                  onError={() =>
-                    setStreamError(
-                      'Preview stream interrupted. Check webcam or backend status.'
-                    )
-                  }
-                />
-                {!handDetected && (
-                  <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-md border border-[#33302D] bg-[#22201E]/95 px-3 py-1.5 text-xs text-[#A39D95]">
-                    Place your hand inside the frame to begin inference
-                  </div>
-                )}
-                {streamError && (
-                  <div className="absolute inset-x-4 bottom-12 rounded-md border border-amber-500/40 bg-[#22201E]/95 px-3 py-2 text-center text-xs text-amber-300">
-                    {streamError}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="text-center px-6">
-                <CameraOff className="mx-auto h-10 w-10 text-[#857F78]" aria-hidden="true" />
-                <p className="mt-3 text-sm font-medium text-[#F3F1ED]">
-                  {liveStatus?.camera_running &&
-                  liveStatus.camera_owner !== 'recognition'
-                    ? `Camera in use by ${liveStatus.camera_owner}`
-                    : 'Camera preview is stopped'}
-                </p>
-                <p className="mt-1 max-w-sm text-xs text-[#A39D95]">
-                  {!backendConnected
-                    ? 'Start the FastAPI backend server on 127.0.0.1:8000, then click Start Camera.'
-                    : 'Click Start Camera to run local MediaPipe, SVM, and LSTM recognition.'}
-                </p>
-              </div>
-            )}
-
-            {cameraActive && (
-              <>
-                <div className="absolute top-3 left-3 flex items-center gap-2 rounded-md border border-[#33302D] bg-[#22201E]/95 px-2.5 py-1 text-xs font-mono text-[#F3F1ED]">
-                  <Gauge className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                  {fpsValue.toFixed(1)} FPS
-                </div>
-                <div className="absolute top-3 right-3 rounded-md border border-[#33302D] bg-[#22201E]/95 px-2.5 py-1 text-xs font-mono text-[#D97736]">
-                  Infer: {latencyValue.toFixed(1)} ms
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant={cameraActive ? 'secondary' : 'primary'}
-                loading={cameraBusy}
-                disabled={!demoMode && !backendConnected}
-                icon={
-                  cameraActive ? (
-                    <CameraOff className="h-4 w-4" />
-                  ) : (
-                    <Camera className="h-4 w-4" />
-                  )
-                }
-                onClick={() => void handleToggleCamera()}
-              >
-                {cameraActive ? 'Stop Camera' : 'Start Camera'}
-              </Button>
-              {demoMode && (
-                <Button
-                  variant="ghost"
-                  disabled={!cameraActive}
-                  onClick={() => setDemoHandDetected((prev) => !prev)}
-                >
-                  {handDetected ? 'Simulate No Hand' : 'Simulate Hand'}
-                </Button>
-              )}
-            </div>
-            <div className="flex items-center gap-2 text-xs text-[#A39D95]">
-              <Activity className="h-3.5 w-3.5 text-[#D97736]" aria-hidden="true" />
-              <span>
-                Active Pipeline:{' '}
-                <strong className="text-[#F3F1ED]">{currentPipeline}</strong>
-              </span>
-            </div>
-          </div>
-        </Card>
-
-        {/* Right: Mode, Prediction, Sentence Builder */}
-        <div className="xl:col-span-5 flex flex-col gap-5">
-          <Card className="p-5">
-            <CardHeader
-              title="Recognition Mode"
-              subtitle={
-                mode === 'AUTO'
-                  ? 'Motion detector routes static poses to SVM and gestures to LSTM.'
-                  : `Locked manually to ${mode} pipeline until changed.`
-              }
-              action={
-                <StatusBadge tone="accent">
-                  {mode === 'AUTO' ? 'Auto Routing' : 'Manual Lock'}
-                </StatusBadge>
-              }
-            />
-            <div className="mt-4">
-              <ModeSelector
-                value={mode}
-                onChange={(nextMode) => void handleModeSelect(nextMode)}
-              />
-            </div>
-          </Card>
-
-          <Card className="p-5">
-            <CardHeader
-              title="Current Prediction"
-              subtitle={`Confidence threshold: ${Math.round(confidenceThreshold * 100)}%`}
-              action={<StatusBadge tone={statusTone}>{statusLabel}</StatusBadge>}
-            />
-
-            <div className="mt-4 flex items-center justify-between gap-4 rounded-lg ss-surface-inset p-4">
-              <div>
-                <p className="text-[11px] font-medium uppercase tracking-wider text-[#857F78]">
-                  Output Sign
-                </p>
-                <p
-                  className={`mt-1 text-3xl font-bold tracking-tight ${
-                    isUncertain
-                      ? 'text-amber-300'
-                      : isSuppressed || isCollecting || !cameraActive || !handDetected
-                        ? 'text-[#857F78]'
-                        : 'text-[#F3F1ED]'
-                  }`}
-                >
-                  {effectiveLabel}
-                </p>
-              </div>
-              <div className="text-right">
-                <p className="text-[11px] font-medium uppercase tracking-wider text-[#857F78]">
-                  Confidence
-                </p>
-                <p className="mt-1 font-mono text-2xl font-semibold text-[#D97736]">
-                  {cameraActive && handDetected && (demoMode || liveConfidence !== null)
-                    ? `${confidencePercent}%`
-                    : '—'}
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-3">
-              <div className="h-2 w-full overflow-hidden rounded-full bg-[#171615]">
-                <motion.div
-                  initial={false}
-                  animate={{
-                    width:
-                      cameraActive &&
-                      handDetected &&
-                      (demoMode || liveConfidence !== null)
-                        ? `${Math.min(100, Math.max(0, confidencePercent))}%`
-                        : '0%',
-                  }}
-                  transition={{ duration: 0.2 }}
-                  className={`h-full rounded-full ${
-                    isUncertain
-                      ? 'bg-amber-400'
-                      : isSuppressed || isCollecting
-                        ? 'bg-[#4B4641]'
-                        : 'bg-[#D97736]'
-                  }`}
-                />
-              </div>
-            </div>
-          </Card>
-
-          <Card className="p-5 flex-1 flex flex-col">
-            <CardHeader
-              title="Sentence Builder & Speech"
-              subtitle="Combines static letters and dynamic words with duplicate protection"
-              action={
-                <label className="inline-flex items-center gap-2 text-xs text-[#A39D95] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoSpeak}
-                    onChange={(e) => onToggleAutoSpeak(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-[#33302D] bg-[#171615] accent-[#D97736]"
-                  />
-                  Auto-Speak
-                </label>
-              }
-            />
-
-            <div
-              aria-label="Recognized sentence output"
-              className="mt-3 min-h-[84px] rounded-lg ss-surface-inset p-3.5 font-mono text-base text-[#F3F1ED]"
-            >
-              {sentenceText || (
-                <span className="text-[#857F78]">
-                  Sentence buffer is empty. Sign a stabilized gesture or press Space...
-                </span>
-              )}
-            </div>
-
-            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Plus className="h-3.5 w-3.5" />}
-                disabled={!canAddSign}
-                onClick={() => void handleSentenceAdd()}
-              >
-                Add
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Delete className="h-3.5 w-3.5" />}
-                onClick={() => void handleSentenceBackspace()}
-              >
-                Back
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<RotateCcw className="h-3.5 w-3.5" />}
-                onClick={() => void handleSentenceUndo()}
-              >
-                Undo
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Space className="h-3.5 w-3.5" />}
-                onClick={() => void handleSentenceSpace()}
-              >
-                Space
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<Trash2 className="h-3.5 w-3.5" />}
-                onClick={() => void handleSentenceClear()}
-              >
-                Clear
-              </Button>
-            </div>
-
-            <div className="mt-2.5 flex items-center gap-2">
-              <Button
-                variant="primary"
-                size="sm"
-                className="flex-1"
-                loading={speaking}
-                icon={<Volume2 className="h-3.5 w-3.5" />}
-                onClick={() => void handleSpeakSentence()}
-              >
-                Speak Sentence
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<VolumeX className="h-3.5 w-3.5" />}
-                onClick={() => void handleStopSpeech()}
-              >
-                Stop
-              </Button>
-            </div>
-
-            <div className="mt-3 flex items-center gap-1.5 text-[11px] text-[#857F78]">
-              <Sparkles className="h-3.5 w-3.5 text-[#D97736]" aria-hidden="true" />
-              <span>
-                Shortcuts: Space (Add) · Backspace (Del) · Enter (Space) · C (Clear)
-              </span>
-            </div>
-          </Card>
+          <RecognitionModeSelector
+            value={mode}
+            onChange={(nextMode) => void handleModeSelect(nextMode)}
+          />
         </div>
+      </div>
+
+      {/* Row 2: Sentence Builder (left ~55%) + Detection Status (right ~45%) */}
+      <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-[1.22fr_1fr]">
+        <SentenceBuilderCard
+          sentenceText={sentenceText}
+          speaking={speaking}
+          canAddSign={canAddSign}
+          autoSpeak={autoSpeak}
+          onAddSign={() => void handleSentenceAdd()}
+          onBackspace={() => void handleSentenceBackspace()}
+          onUndo={() => void handleSentenceUndo()}
+          onSpace={() => void handleSentenceSpace()}
+          onClear={() => void handleSentenceClear()}
+          onSpeak={() => void speakTextValue(sentenceText)}
+          onStopSpeech={() => void handleStopSpeech()}
+          onToggleAutoSpeak={onToggleAutoSpeak}
+        />
+
+        <DetectionStatusCard
+          cameraActive={cameraActive}
+          handDetected={handDetected}
+          landmarks={liveStatus?.landmarks}
+          mode={mode}
+          activePipeline={currentPipeline}
+          stabilityBars={stabilityBars}
+          latencyMs={latencyValue}
+        />
+      </div>
+
+      {/* Row 3: Recent Recognitions (left ~52%) + Session Statistics (right ~48%) */}
+      <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-[1.06fr_1fr]">
+        <RecentRecognitions entries={historyEntries} />
+
+        <SessionStatistics
+          supportedLabels={sessionStats.supportedLabels}
+          totalSamples={sessionStats.totalSamples}
+          testAccuracy={sessionStats.testAccuracy}
+          avgInferenceMs={sessionStats.avgInferenceMs}
+          accuracyDetail={sessionStats.accuracyDetail}
+        />
       </div>
     </div>
   );

@@ -31,6 +31,7 @@ export function App() {
   const [activePipeline, setActivePipeline] = useState<ActivePipeline>('STATIC');
   const [fps, setFps] = useState<number>(0);
   const [latencyMs, setLatencyMs] = useState<number>(0);
+  const [liveCameraActive, setLiveCameraActive] = useState<boolean>(false);
   const [settings, setSettings] = useState<SignSenseSettings>(DEFAULT_SETTINGS);
   const { toasts, push, dismiss } = useToast();
   const backend = useBackend();
@@ -82,17 +83,21 @@ export function App() {
       ? settings.dynamicConfidenceThreshold
       : settings.staticConfidenceThreshold;
 
+  const cameraActive =
+    liveCameraActive || Boolean(backend.systemStatus?.camera.ready);
+
   return (
     <>
       <AppShell
         activePage={activePage}
         onNavigate={setActivePage}
-        mode={mode}
-        activePipeline={activePipeline}
-        fps={fps}
         latencyMs={latencyMs}
+        fps={fps}
+        cameraActive={cameraActive}
         backendConnected={backend.connected}
         backendChecking={backend.checking}
+        backendVersion={backend.health?.version ?? null}
+        systemStatus={backend.systemStatus}
       >
         <AnimatePresence mode="wait">
           <motion.div
@@ -122,6 +127,7 @@ export function App() {
                   setFps(nextFps);
                   setLatencyMs(nextLat);
                 }}
+                onCameraActiveChange={setLiveCameraActive}
                 backendConnected={backend.connected}
               />
             )}

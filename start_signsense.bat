@@ -51,11 +51,21 @@ if not exist "%PROJECT_ROOT%frontend\node_modules" (
     popd
 )
 
-echo [1/3] Starting FastAPI Backend on http://127.0.0.1:8000 ...
-start "SignSense AI - Backend (FastAPI)" cmd /k "cd /d "%PROJECT_ROOT%" && "%PROJECT_ROOT%.venv\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000"
+netstat -ano | findstr /R /C:"127\.0\.0\.1:8000 .*LISTENING" >nul
+if errorlevel 1 (
+    echo [1/3] Starting FastAPI Backend on http://127.0.0.1:8000 ...
+    start "SignSense AI - Backend (FastAPI)" cmd /k "cd /d "%PROJECT_ROOT%" && "%PROJECT_ROOT%.venv\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000"
+) else (
+    echo [1/3] FastAPI Backend is already listening on http://127.0.0.1:8000.
+)
 
-echo [2/3] Starting React + Vite Frontend on http://127.0.0.1:5173 ...
-start "SignSense AI - Frontend (Vite)" cmd /k "cd /d "%PROJECT_ROOT%frontend" && npm run dev -- --host 127.0.0.1 --port 5173"
+netstat -ano | findstr /R /C:"127\.0\.0\.1:5173 .*LISTENING" >nul
+if errorlevel 1 (
+    echo [2/3] Starting React + Vite Frontend on http://127.0.0.1:5173 ...
+    start "SignSense AI - Frontend (Vite)" cmd /k "cd /d "%PROJECT_ROOT%frontend" && npm run dev -- --host 127.0.0.1 --port 5173"
+) else (
+    echo [2/3] React + Vite Frontend is already listening on http://127.0.0.1:5173.
+)
 
 echo [3/3] Opening SignSense AI in your browser...
 timeout /t 3 /nobreak >nul

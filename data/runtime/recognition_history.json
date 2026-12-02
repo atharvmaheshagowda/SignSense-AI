@@ -2,6 +2,114 @@
   "version": 1,
   "entries": [
     {
+      "id": "hist_20261201181207_640157",
+      "timestamp": "2026-12-01T18:12:07.100967+00:00",
+      "sign": "HELLO",
+      "confidence": 0.9175,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201181201_60315b",
+      "timestamp": "2026-12-01T18:12:01.017555+00:00",
+      "sign": "HI",
+      "confidence": 0.9865,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201180920_db08bd",
+      "timestamp": "2026-12-01T18:09:20.606433+00:00",
+      "sign": "HELLO",
+      "confidence": 0.9053,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201180842_15d29b",
+      "timestamp": "2026-12-01T18:08:42.178969+00:00",
+      "sign": "HI",
+      "confidence": 0.978,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201180103_94ea1f",
+      "timestamp": "2026-12-01T18:01:03.753420+00:00",
+      "sign": "HI",
+      "confidence": 0.9931,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201180052_8502af",
+      "timestamp": "2026-12-01T18:00:52.897421+00:00",
+      "sign": "FUCK_ME",
+      "confidence": 0.7662,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201180041_ee6c41",
+      "timestamp": "2026-12-01T18:00:41.343081+00:00",
+      "sign": "HELLO",
+      "confidence": 0.7712,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201175219_d88690",
+      "timestamp": "2026-12-01T17:52:19.654271+00:00",
+      "sign": "HI",
+      "confidence": 0.9299,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201175213_91225e",
+      "timestamp": "2026-12-01T17:52:13.246989+00:00",
+      "sign": "HELLO",
+      "confidence": 0.8406,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201175202_e31bcb",
+      "timestamp": "2026-12-01T17:52:02.843275+00:00",
+      "sign": "HI",
+      "confidence": 0.9813,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201173535_3f8517",
+      "timestamp": "2026-12-01T17:35:35.794935+00:00",
+      "sign": "HI",
+      "confidence": 0.9089,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
+      "id": "hist_20261201173519_22767d",
+      "timestamp": "2026-12-01T17:35:19.524176+00:00",
+      "sign": "HELLO",
+      "confidence": 0.9801,
+      "mode": "DYNAMIC",
+      "pipeline": "DYNAMIC",
+      "spoken": true
+    },
+    {
       "id": "hist_20261201103849_59b7be",
       "timestamp": "2026-12-01T10:38:49.326101+00:00",
       "sign": "L",

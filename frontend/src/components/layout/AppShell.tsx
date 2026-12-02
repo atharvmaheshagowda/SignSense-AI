@@ -1,29 +1,32 @@
 import { useState, type ReactNode } from 'react';
-import type { ActivePipeline, PageId, RecognitionMode } from '../../types/signSense';
+import type { SystemStatusResponse } from '../../services/systemApi';
+import type { PageId } from '../../types/signSense';
+import { MainHeader } from './MainHeader';
 import { Sidebar } from './Sidebar';
-import { TopBar } from './TopBar';
 
 interface AppShellProps {
   activePage: PageId;
   onNavigate: (page: PageId) => void;
-  mode: RecognitionMode;
-  activePipeline: ActivePipeline;
   latencyMs: number;
   fps: number;
+  cameraActive?: boolean;
   backendConnected: boolean;
   backendChecking: boolean;
+  backendVersion?: string | null;
+  systemStatus?: SystemStatusResponse | null;
   children: ReactNode;
 }
 
 export function AppShell({
   activePage,
   onNavigate,
-  mode,
-  activePipeline,
   latencyMs,
   fps,
+  cameraActive = false,
   backendConnected,
   backendChecking,
+  backendVersion = null,
+  systemStatus = null,
   children,
 }: AppShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -37,17 +40,19 @@ export function AppShell({
         onCloseMobile={() => setMobileOpen(false)}
         backendConnected={backendConnected}
         backendChecking={backendChecking}
+        backendVersion={backendVersion}
+        systemStatus={systemStatus}
+        cameraActive={cameraActive}
       />
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar
+        <MainHeader
           activePage={activePage}
-          mode={mode}
-          activePipeline={activePipeline}
+          cameraActive={cameraActive}
           latencyMs={latencyMs}
           fps={fps}
           onOpenMobileMenu={() => setMobileOpen(true)}
         />
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
+        <main className="w-full flex-1 px-5 pb-4 pt-1 sm:px-6">
           {children}
         </main>
       </div>

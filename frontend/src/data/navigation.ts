@@ -1,26 +1,62 @@
 import {
-  BarChart3,
+  BarChart2,
   Cpu,
-  Database,
   History,
-  LayoutDashboard,
+  Home,
+  Layers,
   Settings,
-  Video,
+  SquarePlay,
 } from 'lucide-react';
 import type { PageId } from '../types/signSense';
 
 export interface NavItem {
   id: PageId;
   label: string;
-  icon: typeof LayoutDashboard;
+  subtitle: string;
+  icon: typeof Home;
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'live', label: 'Live Recognition', icon: Video },
-  { id: 'dataset', label: 'Dataset Collection', icon: Database },
-  { id: 'training', label: 'Model Training', icon: Cpu },
-  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-  { id: 'history', label: 'Recognition History', icon: History },
-  { id: 'settings', label: 'Settings', icon: Settings },
+  {
+    id: 'overview',
+    label: 'Overview',
+    subtitle: 'Local ASL runtime health, model inventory, and dataset summary',
+    icon: Home,
+  },
+  {
+    id: 'live',
+    label: 'Live Recognition',
+    subtitle: 'Real-time ASL recognition with static and dynamic sign detection',
+    icon: SquarePlay,
+  },
+  {
+    id: 'dataset',
+    label: 'Dataset Collection',
+    subtitle: 'Capture and inspect labeled ASL pose and sequence datasets',
+    icon: Layers,
+  },
+  {
+    id: 'training',
+    label: 'Model Training',
+    subtitle: 'Train and validate offline SVM and LSTM recognition models',
+    icon: Cpu,
+  },
+  {
+    id: 'analytics',
+    label: 'Analytics',
+    subtitle: 'Dataset coverage, recognition distributions, and runtime latency',
+    icon: BarChart2,
+  },
+  {
+    id: 'history',
+    label: 'Recognition History',
+    subtitle: 'Persistent local log of committed ASL detections',
+    icon: History,
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    subtitle: 'Configure camera device, inference thresholds, and offline speech',
+    icon: Settings,
+  },
 ];
